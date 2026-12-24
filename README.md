@@ -1,5 +1,7 @@
 # QueryMind
 
+[![CI](https://github.com/hzwjs/QueryMind/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hzwjs/QueryMind/actions/workflows/ci.yml)
+
 QueryMind 是基于 Pi 的 AI 数据分析师。它可以查阅企业仓库、理解业务定义、查询获准访问的数据，用文字回答问题或用 OpenUI 展示结果。用户在同一对话中补充条件、追问或修改问题。
 
 [系统架构与查询时序](docs/README.md) · [DBX 接入](docs/dbx.md) · [OpenUI 工具](docs/openui.md) · [验证与排障](docs/validation.md) · [项目约束](AGENTS.md)
