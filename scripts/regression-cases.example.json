@@ -1,0 +1,19 @@
+{
+  "cases": [
+    {
+      "name": "query-with-view",
+      "question": "<a data question requesting a view>",
+      "expectedStatus": "ready",
+      "requireValidation": true,
+      "expectView": true,
+      "minimumRowCount": 1
+    },
+    {
+      "name": "conversation",
+      "question": "<a question requesting a text reply>",
+      "expectedStatus": "ready",
+      "expectView": false,
+      "forbiddenTools": ["execute_sql"]
+    }
+  ]
+}

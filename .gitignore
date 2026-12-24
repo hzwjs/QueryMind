@@ -1,0 +1,39 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Runtime state and local data
+.querymind/
+artifacts/
+.local/
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+
+# Logs and temporary files
+*.log
+tmp/
+temp/
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.openidea/
+.vscode/
+*.swp
+*.swo
+
+# Tool-generated review output
+.impeccable/
