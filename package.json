@@ -10,7 +10,9 @@
     "dev:fixture": "QUERYMIND_MODE=fixture tsx server/index.ts",
     "build": "tsc -p tsconfig.json && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "env -u QUERYMIND_REPO_ROOT -u QUERYMIND_STATE_DIR -u QUERYMIND_ACCESS_SCOPE -u MAGPIE_CONTEXT_WINDOW -u MAGPIE_MAX_OUTPUT_TOKENS -u MAGPIE_INPUT_LIMIT -u MAGPIE_MAX_REQUEST_BYTES -u DBX_MCP_COMMAND -u DBX_MCP_ARGS -u DBX_MCP_TOOL -u DBX_CONNECTION_ID -u DBX_CONNECTION_NAME -u DBX_DATABASE -u DBX_DATABASES QUERYMIND_MODE=fixture node --import tsx --test test/*.test.ts",
+    "provision:dbx": "tsx scripts/provision-dbx-server.ts",
+    "verify:dbx": "tsx scripts/verify-dbx-server.ts",
+    "test": "env -u QUERYMIND_DEPLOYMENT -u QUERYMIND_REPO_ROOT -u QUERYMIND_STATE_DIR -u QUERYMIND_ACCESS_SCOPE -u MAGPIE_CONTEXT_WINDOW -u MAGPIE_MAX_OUTPUT_TOKENS -u MAGPIE_INPUT_LIMIT -u MAGPIE_MAX_REQUEST_BYTES -u DBX_MCP_COMMAND -u DBX_MCP_ARGS -u DBX_MCP_TOOL -u DBX_MCP_TRANSPORT -u DBX_MCP_ALLOW_WRITES -u DBX_CONNECTION_ID -u DBX_CONNECTION_NAME -u DBX_DATABASE -u DBX_DATABASES -u DBX_DATA_DIR -u DBX_SECRET_KEY_FILE QUERYMIND_MODE=fixture QUERYMIND_OBSERVER=off node --import tsx --test test/*.test.ts",
     "regression:live": "tsx scripts/live-regression.ts"
   },
   "dependencies": {

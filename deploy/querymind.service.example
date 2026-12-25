@@ -1,0 +1,40 @@
+[Unit]
+Description=QueryMind with an embedded DBX MCP service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=querymind
+Group=querymind
+WorkingDirectory=/opt/querymind/app
+Environment=QUERYMIND_DEPLOYMENT=server
+Environment=HOST=127.0.0.1
+Environment=PORT=3001
+Environment=QUERYMIND_MODE=agent
+Environment=QUERYMIND_STATE_DIR=/var/lib/querymind/state
+Environment=QUERYMIND_REPO_ROOT=/opt/querymind/repository
+Environment=QUERYMIND_ACCESS_SCOPE=replace-with-deployment-scope
+EnvironmentFile=-/etc/querymind/querymind.env
+Environment=DBX_MCP_COMMAND=/opt/querymind/dbx/bin/dbx-mcp
+Environment='DBX_MCP_ARGS=["--transport","stdio"]'
+Environment=DBX_MCP_TOOL=dbx_execute_query
+Environment=DBX_CONNECTION_ID=replace-with-server-connection-id
+Environment=DBX_DATABASE=replace-with-default-database
+Environment=DBX_DATABASES=replace-with-authorized-databases
+Environment=DBX_DATA_DIR=/var/lib/querymind/dbx
+LoadCredential=dbx-secret-key:/etc/querymind/secrets/dbx-secret-key
+Environment=DBX_SECRET_KEY_FILE=%d/dbx-secret-key
+ExecStartPre=/usr/bin/test -x /opt/querymind/dbx/bin/dbx-mcp
+ExecStartPre=/usr/bin/test -d /var/lib/querymind/dbx
+ExecStart=/usr/bin/node --import /opt/querymind/app/node_modules/tsx/dist/loader.mjs /opt/querymind/app/server/index.ts
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/querymind
+
+[Install]
+WantedBy=multi-user.target

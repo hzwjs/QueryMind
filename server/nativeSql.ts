@@ -6,7 +6,21 @@ type TableBinding = { name: string; physical?: { database?: string; table: strin
 type QueryScope = { tables: TableBinding[]; outer?: QueryScope };
 
 export function effectiveQueryDatabase(database?: string): string | undefined {
-  return process.env.DBX_DATABASE?.trim() || database?.trim() || undefined;
+  return assertConfiguredQueryDatabase(process.env.DBX_DATABASE?.trim() || database?.trim());
+}
+
+export function configuredQueryDatabases(): string[] {
+  return [...new Set((process.env.DBX_DATABASES || "")
+    .split(/[;,]/).map((value) => value.trim()).filter(Boolean))];
+}
+
+export function assertConfiguredQueryDatabase(database?: string): string | undefined {
+  const selected = database?.trim() || undefined;
+  const allowed = configuredQueryDatabases();
+  if (selected && allowed.length && !allowed.includes(selected)) {
+    sqlError(`数据库 ${JSON.stringify(selected)} 不在服务配置的授权库范围内。`, "dbx_database_scope");
+  }
+  return selected;
 }
 
 function sqlError(message: string, code = "sql_invalid"): never {
@@ -74,6 +88,7 @@ export function validateNativeSql(args: SqlArgs, evidence?: SchemaEvidence): str
   }
 
   function addSource(database: string | undefined, table: string, scope: QueryScope, alias?: string) {
+    database = assertConfiguredQueryDatabase(database);
     const tables = sources.get(database) ?? new Set<string>();
     tables.add(table);
     sources.set(database, tables);

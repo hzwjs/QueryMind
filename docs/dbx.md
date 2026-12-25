@@ -12,8 +12,18 @@
 | `DBX_MCP_ARGS` | 启动参数，格式为 JSON 字符串数组 |
 | `DBX_CONNECTION_ID`、`DBX_CONNECTION_NAME` | 服务配置的连接选择器，模型没有连接切换参数 |
 | `DBX_DATABASE` | 执行默认库，优先于查询参数的 `database` |
-| `DBX_DATABASES` | Schema 检索候选库，逗号或分号分隔，不构成访问控制 |
+| `DBX_DATABASES` | QueryMind 允许检索、描述和执行的数据库，逗号或分号分隔 |
 | `DBX_MCP_TOOL` | 由服务指定查询工具，须符合对应只读查询契约 |
+
+### 服务器内置 stdio 部署
+
+服务器模式设置 `QUERYMIND_DEPLOYMENT=server`，由 QueryMind 进程通过 stdio 启动服务器上的 `dbx-mcp`。生产配置需要 `DBX_MCP_COMMAND`、`DBX_MCP_ARGS`、`DBX_CONNECTION_ID`、`DBX_DATABASE`、`DBX_DATABASES`、`DBX_DATA_DIR` 和 `DBX_SECRET_KEY_FILE`。
+
+`DBX_DATA_DIR` 指向服务器 DBX 数据目录，`DBX_SECRET_KEY_FILE` 指向服务器密钥管理提供的私有文件。QueryMind 只向 DBX 子进程传递 DBX 运行值，不传递模型密钥或数据库密码。数据库密码保留在 DBX 支持的加密连接配置中。
+
+生产模式要求 stdio 传输、固定连接 ID、私有数据目录和私有密钥文件。DBX 桌面应用、macOS Keychain、用户目录连接库和本机 LaunchAgent 不属于服务器部署依赖。
+
+`DBX_DATABASES` 是 QueryMind 的数据库允许列表。`schema_databases` 只返回允许列表中的 DBX 目录项，`schema_search`、`schema_describe` 和 `execute_sql` 在调用 DBX 前拒绝其他库。单库配置时，QueryMind 还向 DBX 子进程设置 `DBX_MCP_SCOPE_DATABASE`。多库配置时，DBX 当前没有多库范围变量，QueryMind 不设置单库范围，允许列表检查和只读 MySQL 账号的数据库授权共同形成边界。`DBX_DATABASE` 只决定未限定表名的默认库，生产配置应让它出现在 `DBX_DATABASES` 中。
 
 **租户与行访问范围由数据源强制执行。** 配置受限的只读连接，限定可访问的库、表、视图与租户行，禁止写入、文件访问、危险函数和存储例程。DBX 的连接和全局策略影响执行权限。QueryMind 不根据列名补写租户条件，没有用户到数据库行的权限映射。浏览器会话归属保护的是会话与结果。一个服务实例共用同一套 DBX 连接配置，不能用它分隔权限不同的用户。
 
@@ -25,7 +35,7 @@ MCP 子进程接收服务进程的环境变量。使用受信任的命令和受�
 
 ## 表结构与原生查询
 
-`schema_databases` 供 Agent 查阅当前连接可见的库名。DBX 声明 `dbx_list_databases` 时，工具按服务配置的连接请求目录。库名按来源顺序存入可回读原件，`tool.result` 记录数量。目录不改变默认库、检索候选配置或正式描述。工具缺失、访问被拒或响应格式异常时返回目录不可用。空目录表示本次返回零项，未列出的名称不能据此判定为不存在。
+`schema_databases` 供 Agent 查阅当前连接可见且被服务允许的库名。DBX 声明 `dbx_list_databases` 时，工具按服务配置的连接请求目录，再按 `DBX_DATABASES` 过滤。库名按来源顺序存入可回读原件，`tool.result` 记录数量。目录不改变默认库或正式描述。工具缺失、访问被拒或响应格式异常时返回目录不可用。空目录表示本次返回零项，未列出的名称不能据此判定为不存在。
 
 `schema_search` 提供候选表，`catalogOnly` 可限定为表目录。使用空检索词浏览所选范围。未指定表时，普通关键词无匹配会返回空结果，单字按输入内容匹配。结果范围受来源完整度约束。检索词中的点号不提供库表归属。
 

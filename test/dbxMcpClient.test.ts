@@ -73,19 +73,104 @@ test("database catalog preserves the authorized names and only sends the configu
   process.env.DBX_DATABASES = "fixture_default,fixture_other";
   process.env.DBX_CONNECTION_ID = "fixture_selector";
   delete process.env.DBX_CONNECTION_NAME;
-  const databases = ["short", "目录 甲", " mixed name ", "short"];
+  const databases = ["fixture_other", "unrelated", "fixture_default", "fixture_other"];
   const calls = mockToolText(t, () => JSON.stringify({ databases, note: "ignore this field" }), "dbx_list_databases");
   const client = new DbxMcpClient();
   t.after(() => client.close());
   assert.equal(calls.mock.callCount(), 0);
-  assert.deepEqual(await client.schemaDatabases(), { databases, completeness: "unknown" });
+  assert.deepEqual(await client.schemaDatabases(), { databases: ["fixture_other", "fixture_default", "fixture_other"], completeness: "unknown" });
   delete process.env.DBX_CONNECTION_ID;
   process.env.DBX_CONNECTION_NAME = "fixture_name";
-  assert.deepEqual(await client.schemaDatabases(), { databases, completeness: "unknown" });
+  assert.deepEqual(await client.schemaDatabases(), { databases: ["fixture_other", "fixture_default", "fixture_other"], completeness: "unknown" });
   assert.deepEqual(calls.mock.calls.map(({ arguments: [request] }) => request), [
     { name: "dbx_list_databases", arguments: { connection_id: "fixture_selector" } },
     { name: "dbx_list_databases", arguments: { connection_name: "fixture_name" } },
   ]);
+});
+
+test("database catalog filters DBX results to the configured database allowlist", async (t) => {
+  const previous = { DBX_DATABASE: process.env.DBX_DATABASE, DBX_DATABASES: process.env.DBX_DATABASES,
+    DBX_CONNECTION_ID: process.env.DBX_CONNECTION_ID, DBX_CONNECTION_NAME: process.env.DBX_CONNECTION_NAME };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.DBX_DATABASE = "fixture_default";
+  process.env.DBX_DATABASES = "fixture_default,fixture_trade";
+  process.env.DBX_CONNECTION_ID = "fixture_selector";
+  delete process.env.DBX_CONNECTION_NAME;
+  mockToolText(t, () => JSON.stringify({ databases: ["fixture_trade", "information_schema", "fixture_default"] }), "dbx_list_databases");
+  const client = new DbxMcpClient();
+  t.after(() => client.close());
+
+  assert.deepEqual(await client.schemaDatabases(), { databases: ["fixture_trade", "fixture_default"], completeness: "unknown" });
+});
+
+test("schema search rejects a database outside the configured allowlist before DBX", async (t) => {
+  const previous = { DBX_DATABASE: process.env.DBX_DATABASE, DBX_DATABASES: process.env.DBX_DATABASES };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.DBX_DATABASE = "fixture_default";
+  process.env.DBX_DATABASES = "fixture_default,fixture_trade";
+  const calls = mockToolText(t, () => assert.fail("An unauthorized database must not reach DBX."));
+  const client = new DbxMcpClient();
+  t.after(() => client.close());
+
+  await assert.rejects(
+    client.schemaSearch({ query: "facts", database: "fixture_forbidden", tableHints: ["facts"] }),
+    (error: Error & { code?: string }) => error.code === "dbx_database_scope" && /fixture_forbidden/.test(error.message),
+  );
+  assert.equal(calls.mock.callCount(), 0);
+});
+
+test("schema describe rejects a database outside the configured allowlist before DBX", async (t) => {
+  const previous = { DBX_DATABASE: process.env.DBX_DATABASE, DBX_DATABASES: process.env.DBX_DATABASES };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.DBX_DATABASE = "fixture_default";
+  process.env.DBX_DATABASES = "fixture_default,fixture_trade";
+  const calls = mockToolText(t, () => assert.fail("An unauthorized database must not reach DBX."));
+  const client = new DbxMcpClient();
+  t.after(() => client.close());
+
+  await assert.rejects(
+    client.schemaDescribe({ tables: ["fixture_forbidden.facts"] }),
+    (error: Error & { code?: string }) => error.code === "dbx_database_scope" && /fixture_forbidden/.test(error.message),
+  );
+  assert.equal(calls.mock.callCount(), 0);
+});
+
+test("SQL rejects a database outside the configured allowlist before DBX", async (t) => {
+  const previous = { DBX_DATABASE: process.env.DBX_DATABASE, DBX_DATABASES: process.env.DBX_DATABASES };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.DBX_DATABASE = "fixture_default";
+  process.env.DBX_DATABASES = "fixture_default,fixture_trade";
+  const calls = mockToolText(t, () => assert.fail("An unauthorized database must not reach DBX."));
+  const client = new DbxMcpClient();
+  t.after(() => client.close());
+
+  await assert.rejects(
+    client.executeSql({ sql: "SELECT 1 FROM `fixture_forbidden`.`facts`", database: "fixture_forbidden" }, {
+      source: "dbx", tables: [{ database: "fixture_forbidden", name: "facts", columns: [] }],
+    }),
+    (error: Error & { code?: string }) => error.code === "dbx_database_scope" && /fixture_forbidden/.test(error.message),
+  );
+  assert.equal(calls.mock.callCount(), 0);
 });
 
 test("database catalog checks DBX discovery before issuing any catalog or SQL calls", async (t) => {
@@ -199,12 +284,15 @@ test("staged pages use the database selected for execution, including an empty c
 });
 
 test("a conflicting database argument explains missing unqualified physical sources before DBX is called", async (t) => {
-  const original = process.env.DBX_DATABASE;
+  const original = { DBX_DATABASE: process.env.DBX_DATABASE, DBX_DATABASES: process.env.DBX_DATABASES };
   t.after(() => {
-    if (original === undefined) delete process.env.DBX_DATABASE;
-    else process.env.DBX_DATABASE = original;
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
   process.env.DBX_DATABASE = " db_a ";
+  process.env.DBX_DATABASES = "db_a,db_b";
   const calls = mockToolText(t, () => assert.fail("A rejected query must not reach DBX."));
   const client = new DbxMcpClient();
   t.after(() => client.close());
@@ -249,12 +337,15 @@ test("a conflicting database argument explains missing unqualified physical sour
 });
 
 test("actual execution reports the effective database for same-named tables without changing qualified SQL or parameters", async (t) => {
-  const original = process.env.DBX_DATABASE;
+  const original = { DBX_DATABASE: process.env.DBX_DATABASE, DBX_DATABASES: process.env.DBX_DATABASES };
   t.after(() => {
-    if (original === undefined) delete process.env.DBX_DATABASE;
-    else process.env.DBX_DATABASE = original;
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
   process.env.DBX_DATABASE = " db_a ";
+  process.env.DBX_DATABASES = "db_a,db_b";
   const unqualified = "SELECT id FROM facts";
   const qualified = "WITH facts AS (SELECT id FROM `db_b`.`facts` WHERE id > ?) SELECT f.id FROM facts AS f";
   const parameters = [{ type: "int", value: 0 }];

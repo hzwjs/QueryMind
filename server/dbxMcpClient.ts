@@ -5,7 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { QueryParameter, SchemaEvidence, StructuredResult } from "./types.ts";
 import type { QueryReceipt, TurnArchive } from "./turnArchive.ts";
-import { effectiveQueryDatabase, validateNativeSql } from "./nativeSql.ts";
+import { assertDbxServerFiles, dbxChildEnvironment, dbxRuntimeConfig } from "./dbxRuntime.ts";
+import { assertConfiguredQueryDatabase, configuredQueryDatabases, effectiveQueryDatabase, validateNativeSql } from "./nativeSql.ts";
 import {
   coverage,
   normalizeSchemaValue,
@@ -37,13 +38,13 @@ type DescriptionFailure = SchemaObjectName & { reason: "unavailable" | "identity
 export type SchemaDescriptionEvidence = SchemaEvidence & { failures?: DescriptionFailure[] };
 
 export function schemaDescribeTargets(args: SchemaDescribeArgs): SchemaObjectName[] {
-  const defaultDatabase = args.database?.trim() || effectiveQueryDatabase();
+  const defaultDatabase = assertConfiguredQueryDatabase(args.database?.trim() || effectiveQueryDatabase());
   const targets = new Map<string, SchemaObjectName>();
   for (const value of args.tables) {
     if (!value.trim()) continue;
     const target = parseSchemaObjectName(value);
     if (!target) throw invalidDescriptionTarget();
-    const database = target.database ?? defaultDatabase;
+    const database = assertConfiguredQueryDatabase(target.database ?? defaultDatabase);
     const { table } = target;
     targets.set(JSON.stringify([database, table]), database === undefined ? { table } : { database, table });
   }
@@ -280,7 +281,11 @@ export class DbxMcpClient {
           !databases.every((name): name is string => typeof name === "string" && Boolean(name.trim()) && !/[\u0000-\u001f\u007f]/.test(name))) {
         return { unavailable: "failed" };
       }
-      return { databases, completeness: coverage(response).completeness ?? "unknown" };
+      const allowed = new Set(configuredQueryDatabases());
+      return {
+        databases: allowed.size ? databases.filter((name) => allowed.has(name)) : databases,
+        completeness: coverage(response).completeness ?? "unknown",
+      };
     } catch {
       this.abort.signal.throwIfAborted();
       return { unavailable: "failed" };
@@ -311,6 +316,7 @@ export class DbxMcpClient {
   }
 
   private async schemaSearchSingle(args: SchemaSearchArgs, database?: string): Promise<SchemaEvidence> {
+    database = assertConfiguredQueryDatabase(database);
     let catalogNames: string[] = [];
     let catalogPartial = false;
     // A context window can contain a semantically unrelated table that happens
@@ -506,17 +512,12 @@ export class DbxMcpClient {
   }
 
   private async openClient(): Promise<Client> {
-    const externalCommand = process.env.DBX_MCP_COMMAND;
-    const command = externalCommand ?? process.execPath;
-    const args = process.env.DBX_MCP_ARGS
-      ? JSON.parse(process.env.DBX_MCP_ARGS) as string[]
-      : externalCommand
-        ? []
-        : ["--import", "tsx", new URL("../scripts/fixture-mcp.ts", import.meta.url).pathname];
+    const runtime = dbxRuntimeConfig(process.env, ["--import", "tsx", new URL("../scripts/fixture-mcp.ts", import.meta.url).pathname]);
+    assertDbxServerFiles(runtime);
     const transport = new StdioClientTransport({
-      command,
-      args,
-      env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
+      command: runtime.command,
+      args: runtime.args,
+      env: dbxChildEnvironment(process.env, runtime),
     });
     const client = this.client = new Client({ name: "querymind-mvp", version: "0.1.0" }, { capabilities: {} });
     // DBX MCP currently requires the protocol negotiation fields in request
