@@ -64,8 +64,10 @@ export function createApp(
 
   const requestBytes = 64 * 1024;
   const attachmentRequestBytes = 36 * 1024 * 1024;
-  const json = express.json({ limit: requestBytes });
-  const turnJson = express.json({ limit: attachmentRequestBytes });
+  const requestBodySizes = new WeakMap<object, number>();
+  const recordRequestBytes = (request: object, _response: unknown, buffer: Buffer) => requestBodySizes.set(request, buffer.byteLength);
+  const json = express.json({ limit: requestBytes, verify: recordRequestBytes });
+  const turnJson = express.json({ limit: attachmentRequestBytes, verify: recordRequestBytes });
 
   app.use("/api/mvp", (_request, response, next) => {
     response.set({ "cache-control": "no-store", "cross-origin-resource-policy": "same-origin" });
@@ -204,12 +206,14 @@ export function createApp(
     if (!parsedInput) return response.status(400).json({ error: "question or supported images are required" });
     const allowLarge: unknown = request.body?.allowLarge;
     if (allowLarge !== undefined && allowLarge !== true) return response.status(400).json({ error: "invalid large input flag" });
-    const bodyBytes = Buffer.byteLength(JSON.stringify(request.body));
-    if (!Array.isArray(request.body?.images) && allowLarge !== true && bodyBytes > requestBytes) {
-      return response.status(413).json({ error: "request is too large" });
-    }
-    if (!Array.isArray(request.body?.images) && allowLarge === true && bodyBytes > 3 * 1024 * 1024) {
-      return response.status(413).json({ error: "text attachment is too large" });
+    if (!Array.isArray(request.body?.images)) {
+      const bodyBytes = requestBodySizes.get(request) ?? Buffer.byteLength(JSON.stringify(request.body));
+      if (allowLarge !== true && bodyBytes > requestBytes) {
+        return response.status(413).json({ error: "request is too large" });
+      }
+      if (allowLarge === true && bodyBytes > 3 * 1024 * 1024) {
+        return response.status(413).json({ error: "text attachment is too large" });
+      }
     }
     const { question, content } = parsedInput;
     const mode: unknown = request.body?.mode;
@@ -443,7 +447,7 @@ export function createApp(
       return response.sendFile(join(clientDist, "index.html"));
     };
     app.get(["/", "/index.html"], sendWorkspace);
-    app.use(express.static(clientDist, { index: false }));
+    app.use(express.static(clientDist, { index: false, maxAge: "1y", immutable: true }));
     app.get("*splat", sendWorkspace);
   }
 

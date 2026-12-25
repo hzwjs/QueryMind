@@ -144,6 +144,10 @@ export class ConversationStore {
       this.scope = currentScope(this.key);
       this.db = privateDatabase(join(this.dir, "directory.sqlite"));
       this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -64000;
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS runs(
           id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, tree TEXT NOT NULL,
@@ -195,6 +199,10 @@ export class ConversationStore {
       if (!columns.some(({ name }) => name === "entry")) {
         this.db.exec("ALTER TABLE runs ADD COLUMN entry TEXT CHECK(entry IN ('retained','removed'))");
       }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS runs_visible ON runs(scope,owner,background,deleted,startedAt DESC);
+        CREATE INDEX IF NOT EXISTS runs_state ON runs(scope,state);
+      `);
       this.knowledge = new KnowledgeStore(this.db, this.scope, this.now, {
         available: (origin, scope, owner, run) => !!this.originRow(origin, scope, owner, run),
         open: (origin, scope, owner, run) => this.openOrigin(origin, scope, owner, run),

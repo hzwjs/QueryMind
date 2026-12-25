@@ -72,6 +72,7 @@ type Budget = {
   bytes: number;
   basis: string;
 };
+type StringMetrics = { bytes: number; tokens: number };
 
 export class AgentReadError extends Error {}
 
@@ -290,7 +291,6 @@ export class AgentRead {
     let first = messages.length;
     while (first > 0 && (messages[first - 1].role === "system" || messages[first - 1].role === "toolResult")) first--;
     const candidates: Array<Candidate & { index: number; message: ToolMessage }> = [];
-    const read = this.materialReader();
     for (let index = 0; index < messages.length; index++) {
       const message = messages[index];
       if (message.role !== "toolResult") continue;
@@ -299,9 +299,7 @@ export class AgentRead {
       if (!slot || slot.callId !== message.toolCallId || slot.name !== message.toolName ||
         message.content.length !== 1 || message.content[0]?.type !== "text" ||
         message.content[0].text !== slot.placeholder) continue;
-      const latest = index >= first;
-      const material = latest ? await read(slot.sourceId) : undefined;
-      candidates.push({ slot, latest, material, index, message });
+      candidates.push({ slot, latest: index >= first, index, message });
     }
     if (!this.requests.size) {
       // Pi removed these messages from its active context. Their sources remain
@@ -316,6 +314,10 @@ export class AgentRead {
     const model = candidates.find(({ slot, latest }) => latest && slot.model)?.slot.model ??
       (assistant?.role === "assistant" ? resolveModel(assistant.provider, assistant.model) : undefined);
     if (model && hasCompatiblePayload(model.api)) return undefined;
+    const read = this.materialReader();
+    for (const candidate of candidates) {
+      if (candidate.latest) candidate.material = await read(candidate.slot.sourceId);
+    }
     const result = [...messages];
     const slots = candidates.map((candidate): BodySlot => ({
       candidate,
@@ -438,12 +440,21 @@ export class AgentRead {
   }
 
   private async assemble(slots: BodySlot[], model: Model<Api> | undefined, budget: Budget | undefined, refresh = false): Promise<Delivery[]> {
+    const metricsCache = new Map<string, StringMetrics>();
+    const measure = (value: string): StringMetrics => {
+      const cached = metricsCache.get(value);
+      if (cached) return cached;
+      const encoded = JSON.stringify(value);
+      const metrics = { bytes: Buffer.byteLength(encoded), tokens: estimatedTokens(encoded) };
+      metricsCache.set(value, metrics);
+      return metrics;
+    };
     const adjust = (original: string, replacement: string) => {
       if (!budget) return;
-      const previous = JSON.stringify(original);
-      const encoded = JSON.stringify(replacement);
-      budget.tokens += estimatedTokens(encoded) - estimatedTokens(previous);
-      budget.bytes += Buffer.byteLength(encoded) - Buffer.byteLength(previous);
+      const previous = measure(original);
+      const encoded = measure(replacement);
+      budget.tokens += encoded.tokens - previous.tokens;
+      budget.bytes += encoded.bytes - previous.bytes;
     };
     const chosen: { slot: BodySlot; selection: Selection }[] = [];
     const retained: { slot: BodySlot; delivery: Delivery; fallback: string }[] = [];
@@ -453,7 +464,11 @@ export class AgentRead {
     for (const slot of slots) {
       const { latest, slot: binding } = slot.candidate;
       const verified = !latest && binding.dependencies?.every((id) => visible?.has(id));
-      const material = verified ? undefined : latest && !refresh ? slot.candidate.material : await read(binding.sourceId);
+      const currentVisible = latest && refresh ? this.archive?.visibleStoredSources?.([binding.sourceId]) : undefined;
+      const material = verified ? undefined
+        : latest && !refresh ? slot.candidate.material
+        : currentVisible && !currentVisible.has(binding.sourceId) ? undefined
+        : await read(binding.sourceId);
       if (!verified && !material) {
         const unavailable = JSON.stringify({ ok: false, code: "read_unavailable", message: "引用不存在或当前无法读取。" });
         adjust(binding.placeholder, unavailable);
@@ -523,14 +538,13 @@ export class AgentRead {
     const deliveries: Delivery[] = [];
     for (const { slot, selection, binding, build, minimum } of selected) {
       const { source, range, info } = selection;
-      const base = JSON.stringify(minimum);
-      const baseline = { tokens: estimatedTokens(base), bytes: Buffer.byteLength(base) };
+      const baseline = measure(minimum);
       const occupied = Math.max(0, (budget?.tokens ?? 0) - baseline.tokens);
       const fits = (body: string) => {
         if (!budget) return false;
-        const encoded = JSON.stringify(body);
-        return budget.tokens - baseline.tokens + estimatedTokens(encoded) <= budget.inputLimit
-          && (budget.maxRequestBytes === undefined || budget.bytes - baseline.bytes + Buffer.byteLength(encoded) <= budget.maxRequestBytes);
+        const encoded = measure(body);
+        return budget.tokens - baseline.tokens + encoded.tokens <= budget.inputLimit
+          && (budget.maxRequestBytes === undefined || budget.bytes - baseline.bytes + encoded.bytes <= budget.maxRequestBytes);
       };
       // JSON escaping cannot reduce a prefix below one byte per UTF-16 unit,
       // and this estimator charges at least one token per three units. Any
@@ -610,12 +624,26 @@ export function sourceInfo({ id, kind, text, completeness, data, previousDeliver
   };
 }
 
-function estimatedTokens(text: string, start = 0, end = text.length) {
-  // Rates approximate tokenization. Escaping and protocol framing are included
-  // when this estimator receives the provider's serialized request.
-  let nonAsciiUnits = 0;
-  for (let index = start; index < end; index++) nonAsciiUnits += Number(text.charCodeAt(index) > 127);
-  return Math.ceil((end - start - nonAsciiUnits) / 3 + nonAsciiUnits * 2);
+export function estimatedTokens(text: string, start = 0, end = text.length) {
+  // Rates approximate tokenization. CJK code points are near one token, while
+  // other non-ASCII code points and emoji use a conservative two-token rate.
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let index = start; index < end;) {
+    const codePoint = text.codePointAt(index)!;
+    const width = codePoint > 0xffff ? 2 : 1;
+    if (codePoint <= 0x7f) ascii += 1;
+    else if (isCjkCodePoint(codePoint)) nonAscii += 1;
+    else nonAscii += 2;
+    index += width;
+  }
+  return Math.ceil(ascii / 3 + nonAscii);
+}
+
+function isCjkCodePoint(codePoint: number) {
+  return (codePoint >= 0x2e80 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0x20000 && codePoint <= 0x323af);
 }
 
 function characterBoundary(text: string, index: number) {

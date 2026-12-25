@@ -128,6 +128,17 @@ test("observer Agent receives conversation reading and knowledge_write only", as
   assert.equal(runtime.requests.length, 1);
 });
 
+test("Agent tool descriptions stay within the compact request budget", async (t) => {
+  let bytes = 0;
+  const runtime = await pi(t, undefined, "durable", (request) => {
+    bytes = (request.tools ?? []).reduce((total, tool) => total + Buffer.byteLength(tool.function.description ?? ""), 0);
+    return answer;
+  });
+  await runtime.run();
+  t.diagnostic(`tool description bytes ${bytes}`);
+  assert.ok(bytes <= 14_000, `tool descriptions use ${bytes} bytes`);
+});
+
 for (const storage of ["memory", "durable", "enterprise"] as const) {
   test(`Pi registers the permitted tool set for ${storage} conversations`, async (t) => {
     const runtime = await pi(t, undefined, storage, (request) => {
@@ -165,8 +176,8 @@ for (const storage of ["memory", "durable", "enterprise"] as const) {
       }
       const descriptions = new Map(request.tools.map(({ function: { name, description } }) => [name, description]));
       if (storage !== "enterprise") {
-        assert.match(descriptions.get("render_openui") ?? "", /heading 不得与 table 或 chart 放在同一 items 数组/);
-        assert.match(descriptions.get("render_openui") ?? "", /表格列名和单元格禁止出现原始字段名、表名、状态码和内部代码/);
+        assert.match(descriptions.get("render_openui") ?? "", /布局按行组织/);
+        assert.match(descriptions.get("render_openui") ?? "", /表格保留完整结果/);
       }
       const catalog = descriptions.get("schema_databases");
       const schema = descriptions.get("schema_search");
@@ -177,7 +188,7 @@ for (const storage of ["memory", "durable", "enterprise"] as const) {
       assert.match(schema, /物理结构/);
       for (const description of [catalog, schema]) assert.match(description, /不包含工作区笔记/);
       assert.match(schema, /catalogOnly[^。]*表目录/);
-      assert.match(schema, /跨配置[^。]*分批/);
+      assert.match(schema, /跨获准数据库[^。]*分批/);
       assert.match(schema, /limit[^。]*offset[^。]*分页/);
       if (storage !== "memory") {
         const search = descriptions.get("knowledge_search");

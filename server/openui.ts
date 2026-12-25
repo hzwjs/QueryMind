@@ -36,12 +36,13 @@ const renderParameters = {
     { minItems: 1, description: "从上到下排列的组件行。" }),
 };
 
-export const renderOpenUiSchema = obj(renderParameters);
+const renderOpenUiSchema = obj(renderParameters);
 export const renderOpenUiToolSchema = obj({ ...renderParameters, read: opt(readOptions) });
 
 type Block = Static<typeof blockSchema>;
 type FieldFormat = { format?: "text" | "number" | "percent" | "ratio"; digits?: number };
 const validator = compile(renderOpenUiSchema);
+const numberFormatters = new Map<string, Intl.NumberFormat>();
 
 class BindingError extends Error {
   constructor(readonly field: string, message: string) { super(message); }
@@ -56,11 +57,12 @@ export function renderOpenUi(result: MvpResult | undefined, input: unknown): str
   if (resultId !== result.resultId) throw new Error("resultId 与本轮末次执行通过校验的结果不匹配，请使用该执行对应的结果标识。");
   const rows: string[] = [];
   const blocks: string[] = [];
+  const lookup = columnLookup(result.columns);
   const rowIds = layout.map(({ items }, row) => {
     const ids = items.map((item, column) => {
       const id = `b${blocks.length}`;
       try {
-        blocks.push(`${id} = ${bindBlock(result, item)}`);
+        blocks.push(`${id} = ${bindBlock(result, item, lookup)}`);
       } catch (error) {
         const path = `layout[${row}].items[${column}]`;
         if (error instanceof BindingError) throw new Error(`${path}.${error.field} ${error.message}`);
@@ -74,13 +76,22 @@ export function renderOpenUi(result: MvpResult | undefined, input: unknown): str
   return [`root = Stack([${rowIds.join(", ")}])`, ...rows, ...blocks].join("\n");
 }
 
-function bindBlock(result: MvpResult, block: Block): string {
-  const { columns, rows } = result;
-  const column = (field: string) => {
-    const index = columns.indexOf(field);
-    if (index < 0 || index !== columns.lastIndexOf(field)) throw new Error(`列 ${field} 不存在或重名，可用列为 ${columns.join(", ")}`);
+function columnLookup(columns: string[]) {
+  const columnIndexes = new Map<string, number>();
+  const duplicateColumns = new Set<string>();
+  columns.forEach((name, index) => {
+    if (columnIndexes.has(name)) duplicateColumns.add(name);
+    else columnIndexes.set(name, index);
+  });
+  return (field: string) => {
+    const index = columnIndexes.get(field);
+    if (index === undefined || duplicateColumns.has(field)) throw new Error(`列 ${field} 不存在或重名，可用列为 ${columns.join(", ")}`);
     return index;
   };
+}
+
+function bindBlock(result: MvpResult, block: Block, column: (field: string) => number): string {
+  const { rows } = result;
   const binding = (field: string, { format, digits }: FieldFormat) => ({ index: column(field), format, digits });
   const component = (name: string, ...args: string[]) => `${name}(${args.map((value) => JSON.stringify(value)).join(", ")})`;
   switch (block.kind) {
@@ -165,10 +176,15 @@ function formatValue(value: JsonValue, { format, digits }: FieldFormat): string 
     return plainText(value);
   }
   // Intl in Node 22 accepts decimal strings without the rounding of Number(value).
-  const formatter = new Intl.NumberFormat("zh-CN", {
-    style: format === "ratio" ? "percent" : "decimal",
-    minimumFractionDigits: digits ?? 0, maximumFractionDigits: digits ?? 20,
-  });
+  const key = `${format ?? "number"}:${digits ?? ""}`;
+  let formatter = numberFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat("zh-CN", {
+      style: format === "ratio" ? "percent" : "decimal",
+      minimumFractionDigits: digits ?? 0, maximumFractionDigits: digits ?? 20,
+    });
+    numberFormatters.set(key, formatter);
+  }
   return formatter.format(numericText(value)) + (format === "percent" ? "%" : "");
 }
 

@@ -252,7 +252,7 @@ export class DbxMcpClient {
       columnTypes ??= providedTypes;
       if (!Array.isArray(record.rows)) throw new Error("DBX MCP result page lacks rows");
       const pageRows = record.rows.map((row) => normalizeRow(row, columns));
-      rows.push(...pageRows);
+      for (const row of pageRows) rows.push(row);
       const pageNumber = numberValue(record.page ?? record.pageIndex ?? record.page_index);
       if (pageNumber !== undefined && pageNumber !== expectedPage) throw new Error("DBX MCP result page order mismatch");
       lastReportedRows = numberValue(record.rowCount ?? record.row_count) ?? lastReportedRows;

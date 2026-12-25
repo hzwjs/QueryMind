@@ -483,7 +483,7 @@ export function createQueryMindExtension(
 
   const repoSearch = defineTool({
     name: "repo_search",
-    description: "按词、表列名、符号或文件名搜索仓库。matches 提供原文与行号，pathHints 提供候选路径。",
+    description: "搜索获准仓库，返回带行号的命中和候选路径。",
     parameters: obj({ query: str(), paths: opt(arr(str())), limit: opt(int({ minimum: 1 })), offset: opt(int({ minimum: 0 })),
       contextLines: opt(int({ minimum: 0 })), read: opt(readOptions) }),
     execute: (args, api, context) => {
@@ -493,7 +493,7 @@ export function createQueryMindExtension(
   });
   const repoRead = defineTool({
     name: "repo_read",
-    description: "读取获准仓库的相对路径或 repository/<path>#Lx-Ly 引用。可选全文、起止行号或长行的 UTF-16 偏移量。",
+    description: "读取获准仓库的相对路径或 repository/<path>#Lx-Ly 引用。",
     parameters: obj({ path: str(), startLine: opt(int({ minimum: 1 })), endLine: opt(int({ minimum: 1 })), read: opt(readOptions) }),
     execute: (args, api, context) => {
       const scope = turn(api.conversationId);
@@ -502,7 +502,7 @@ export function createQueryMindExtension(
   });
   const repoTrace = defineTool({
     name: "repo_trace",
-    description: "搜索仓库中指定的符号、配置键或调用。匹配结果包含原文与行号。",
+    description: "按符号、配置键或调用搜索获准仓库，返回带行号的命中。",
     parameters: obj({ symbol: str(), paths: opt(arr(str())), limit: opt(int({ minimum: 1 })), offset: opt(int({ minimum: 0 })),
       contextLines: opt(int({ minimum: 0 })), read: opt(readOptions) }),
     execute: (args, api, context) => {
@@ -521,7 +521,7 @@ export function createQueryMindExtension(
   });
   const schemaSearch = defineTool({
     name: "schema_search",
-    description: "从 DBX 搜索候选表的物理结构，结果不包含工作区笔记。空关键词可浏览所选范围。catalogOnly 为 true 时仅查表目录，按表名和注释匹配。未指定候选表时，搜索可能跨配置的数据库并分批读取表和字段。limit 和 offset 只对返回结果分页。未指定表时，非空关键词无匹配则返回空，检索范围的缺口以回执完整度为准。执行证据来自 schema_describe。",
+    description: "从 DBX 搜索候选表的物理结构，不包含工作区笔记。catalogOnly 只查表目录。未指定表时可跨获准数据库分批搜索，limit 和 offset 控制返回结果分页，完整度标记检索缺口。执行证据来自 schema_describe。",
     parameters: obj({ query: str(), database: opt(str()), tableHints: opt(arr(str())), limit: opt(int({ minimum: 1 })),
       offset: opt(int({ minimum: 0 })), catalogOnly: opt(bool()), read: opt(schemaReadOptions) }),
     execute: (args, api, context) => {
@@ -540,7 +540,7 @@ export function createQueryMindExtension(
   });
   const executeSql = defineTool({
     name: "execute_sql",
-    description: "提交一条原生只读 SQL。表来源须有本轮 Schema 描述。提交新查询会撤销前一个结果的展示资格，保留获准的读取引用。执行成功返回 executionId 和结果元数据。本轮可按各自的 executionId 校验多个查询。read 可选择元数据的全文、范围、关键词或规模。",
+    description: "提交原生只读 SQL。表来源须有本轮 Schema 描述。新查询撤销前一结果的展示资格，成功返回 executionId 和结果元数据，read 可读取结果资料。",
     parameters: obj({
       sql: str({ minLength: 1 }),
       database: opt(str({ description: "未限定库名的物理表使用服务配置的 DBX_DATABASE，execute_sql.database 参数无法覆盖该配置。服务未配置默认库时，execute_sql.database 指定默认库。需要查其他获准的库，请在 SQL 中明确写库名.表名。成功回执的 defaultDatabase 是未限定表使用的已知默认库。" })),
@@ -557,7 +557,7 @@ export function createQueryMindExtension(
   });
   const validateResultTool = defineTool({
     name: "validate_result",
-    description: "按 executionId 核对本轮获准查询的执行回执。通过后返回该执行的 resultId 和可读数据。本轮最新执行校验通过后可绑定视图，较早执行的成功校验供阅读。校验失败撤销当前视图。read 可选择行列、全文或资料规模。",
+    description: "按 executionId 核对本轮执行回执，成功返回 resultId 和数据，失败撤销当前视图，read 可读取行列或资料规模。",
     parameters: obj({ executionId: str(), read: opt(resultReadOptions) }),
     executionMode: "sequential",
     execute: (args, api, context) => {
@@ -567,7 +567,7 @@ export function createQueryMindExtension(
   });
   const renderOpenUiTool = defineTool({
     name: "render_openui",
-    description: "用本轮最新执行且校验通过的 resultId 和真实列名绑定 OpenUI 布局。默认面向非技术人员，用户未要求技术细节时，表格列名和单元格禁止出现原始字段名、表名、状态码和内部代码，无法用已有依据转换的技术列应省略。图表可用 rowNumbers 指定绘图行，同一结果中的表格保留全部行。有效视图会显示在本轮 Markdown 正文下方。正文可概括结论、补充说明，无需重复列出视图中的明细。使用标题说明表格或图表时，标题独占一行，说明独占一行，表格和图表各占一行，heading 不得与 table 或 chart 放在同一 items 数组，同一 items 数组只放同一层级组件。新查询、校验失败或渲染失败使视图失效。调用失败返回绑定错误。回读结果不会恢复展示资格。",
+    description: "用本轮校验通过的 resultId 和真实列名绑定 OpenUI 布局。布局按行组织，heading、note、table、chart 各自独立成行，图表可用 rowNumbers 选行，表格保留完整结果。绑定失败返回错误，成功视图显示在本轮正文下方，新查询或校验失败会使视图失效。",
     parameters: renderOpenUiToolSchema,
     executionMode: "sequential",
     execute: ({ read, ...args }, api, context) => {
@@ -577,11 +577,7 @@ export function createQueryMindExtension(
   });
   const memorySearch = defineTool({
     name: "memory_search",
-    description: [
-      "跨会话检索当前用户获准的已发布问答、纠正、表结构、仓库资料、结果和图表。按原文子串匹配，不区分大小写，空 query 浏览选定范围。",
-      "返回时间、session、matches 的原文位置和 ref、同轮资料 related、各分支全文 branchRefs。用 memory_read 的 ref 展开选定原件或分支。",
-      "related 中 schema_describe 的 objects 标明当时描述过的库表。历史线索不授予本轮 SQL 或展示资格。检索不查询业务数据库。",
-    ].join(" "),
+    description: "检索当前用户获准的已发布问答、纠正、表结构、仓库资料、结果和图表，按原文子串匹配，空 query 浏览范围。结果含命中 ref、同轮 related 和分支 branchRefs，memory_read 可读取原件，历史线索不授予执行或展示资格。",
     parameters: obj({
       query: str(), source: opt(oneOf(memoryKinds)), session: opt(str({ minLength: 1, description: "取自检索结果的会话编号，用于范围筛选。" })),
       from: opt(str({ description: "起始时间，包含。ISO 日期或带时区的时间。" })),

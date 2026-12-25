@@ -10,7 +10,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
-import { AgentRead, AgentReadError, guardProviderRequestBytes, sourceInfo, type ReadOptions } from "../server/agentRead.ts";
+import { AgentRead, AgentReadError, estimatedTokens, guardProviderRequestBytes, sourceInfo, type ReadOptions } from "../server/agentRead.ts";
 import { DbxMcpClient } from "../server/dbxMcpClient.ts";
 import { createQueryMindExtension, TurnTools } from "../server/piTools.ts";
 import type { ReadAttempt, ReadSource, TurnArchive } from "../server/turnArchive.ts";
@@ -394,14 +394,76 @@ test("retention checks prior source access without fetching each large original 
       return [call("repo_read", { path: "two.md" })];
     }
     assert.equal(text, "NEW_REQUEST");
-    assert.equal(load.mock.callCount(), 2);
-    assert.equal(access.mock.callCount(), 1);
+    assert.equal(load.mock.callCount(), 1);
+    assert.equal(access.mock.callCount(), 2);
     assert.deepEqual(access.mock.calls[0].arguments, [[ref]]);
     const retainedBodies = request.messages.filter(({ role }) => role === "tool")
       .map(({ content }) => modelReceipt(content).text).filter((body) => body === visible);
     assert.equal(retainedBodies.length, reads);
     return complete;
   });
+});
+
+test("compatible provider preparation reads each latest source once", async (t) => {
+  const model: Model<"openai-completions"> = {
+    id: "offline", name: "Offline", api: "openai-completions", provider: "offline", baseUrl: "http://localhost:1/v1",
+    input: ["text"], reasoning: false, contextWindow: 40_000, maxTokens: 512,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const archive = new Archive();
+  const readSource = t.mock.method(archive, "readSource");
+  const reads = new AgentRead(archive);
+  const source = await reads.save("read", { kind: "repo_read", text: "一次读取", completeness: "complete" });
+  const { token, placeholder } = await reads.offer("read", "repo_read", source, undefined, model);
+  const task = 1 as unknown as TaskId;
+  await reads.beforeRequest(task, [
+    { role: "user", content: "读取资料", timestamp: 0 },
+    { role: "toolResult", content: [{ type: "text", text: placeholder }], isError: false, timestamp: 1,
+      toolName: "repo_read", toolCallId: "read", details: { queryMindRead: token } },
+  ], () => model);
+  assert.equal(readSource.mock.callCount(), 0);
+  const payload = { max_completion_tokens: model.maxTokens, messages: [
+    { role: "user", content: "读取资料" }, { role: "tool", content: placeholder, tool_call_id: "read" },
+  ] };
+  const prepared = await reads.beforeProviderRequest(task, model, payload);
+  assert.ok(prepared);
+  assert.equal(readSource.mock.callCount(), 1);
+  t.diagnostic(`latest source reads ${readSource.mock.callCount()}`);
+});
+
+test("JSON string measurements are reused during context assembly", async (t) => {
+  const model: Model<"openai-completions"> = {
+    id: "offline", name: "Offline", api: "openai-completions", provider: "offline", baseUrl: "http://localhost:1/v1",
+    input: ["text"], reasoning: false, contextWindow: 40_000, maxTokens: 512,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  const archive = new Archive();
+  const reads = new AgentRead(archive);
+  const source = await reads.save("read", { kind: "repo_read", text: "缓存基准".repeat(200), completeness: "complete" });
+  const { token, placeholder } = await reads.offer("read", "repo_read", source, undefined, model);
+  const stringify = JSON.stringify;
+  let stringCalls = 0;
+  t.mock.method(JSON, "stringify", (value: unknown, ...args: unknown[]) => {
+    if (typeof value === "string" && value.includes("缓存基准")) stringCalls++;
+    return Reflect.apply(stringify, JSON, [value, ...args]);
+  });
+  const task = 1 as unknown as TaskId;
+  await reads.beforeRequest(task, [
+    { role: "user", content: "读取资料", timestamp: 0 },
+    { role: "toolResult", content: [{ type: "text", text: placeholder }], isError: false, timestamp: 1,
+      toolName: "repo_read", toolCallId: "read", details: { queryMindRead: token } },
+  ], () => model);
+  await reads.beforeProviderRequest(task, model, { max_completion_tokens: model.maxTokens, messages: [
+    { role: "user", content: "读取资料" }, { role: "tool", content: placeholder, tool_call_id: "read" },
+  ] });
+  t.diagnostic(`repeated source stringifications ${stringCalls}`);
+  assert.ok(stringCalls <= 4, `repeated source stringifications ${stringCalls}`);
+});
+
+test("Chinese token estimation counts code points instead of UTF-16 units", () => {
+  assert.equal(estimatedTokens("a".repeat(300)), 100);
+  assert.equal(estimatedTokens("中".repeat(1_000)), 1_000);
+  assert.equal(estimatedTokens("🙂".repeat(100)), 200);
 });
 
 test("execution metadata can be requested without column text and read back without re-executing", async (t) => {
@@ -546,7 +608,7 @@ test("a rendered result is readable by its resultId through the actual last row 
     if (index === 3) {
       assert.equal(header.metadata?.resultId, resultId);
       const render = request.tools?.find(tool => tool.function.name === "render_openui");
-      assert.match(render?.function.description ?? "", /Markdown 正文下方.*无需重复列出/);
+      assert.match(render?.function.description ?? "", /视图显示在本轮正文下方/);
       assert.deepEqual(request.messages.filter(message => message.role === "user").map(message => message.content), ["合成资料"]);
       return [call("memory_read", { ref: resultId, read: { mode: "range", rowStart: 70, rowEnd: 78, columns: ["label"] } })];
     }
@@ -761,16 +823,15 @@ test("the provider hook checks that access remains valid after binding a tool re
   const repo = await temporaryRepository(t);
   await writeFile(join(repo, "source.md"), "权限变更后的原件正文");
   const archive = new Archive();
-  const originalRead = archive.readSource.bind(archive);
   let checks = 0;
-  t.mock.method(archive, "readSource", async (id: string) => ++checks === 1 ? originalRead(id) : undefined);
+  t.mock.method(archive, "visibleStoredSources", () => { checks++; return new Set<string>(); });
   await runWire(t, repo, 60_000, archive, (request, index) => {
     if (index === 0) return [call("repo_read", { path: "source.md" })];
     assert.equal(latestReceipts(request)[0].header.code, "read_unavailable");
     assert.doesNotMatch(JSON.stringify(request.messages), /权限变更后的原件正文/);
     return complete;
   });
-  assert.equal(checks, 2);
+  assert.equal(checks, 1);
   assert.deepEqual(archive.attempts, []);
 });
 
@@ -802,7 +863,7 @@ test("a filled provider window reports a gap, and a changed window reopens the s
   const original = "未读取的文本".repeat(4_000);
   await writeFile(join(repo, "source.md"), original);
   const archive = new Archive();
-  await runWire(t, repo, 8_000, archive, (request, index, setWindow) => {
+  await runWire(t, repo, 2_000, archive, (request, index, setWindow) => {
     if (index === 0) return [call("repo_read", { path: "source.md" })];
     const [{ header, text }] = latestReceipts(request);
     if (index === 1) {
@@ -828,7 +889,7 @@ test("a filled provider window reports a gap, and a changed window reopens the s
 test("a compacted message prefix is budgeted again against the retained read receipt", async () => {
   const model: Model<"openai-completions"> = {
     id: "offline", name: "Offline", api: "openai-completions", provider: "offline", baseUrl: "http://localhost:1/v1",
-    input: ["text"], reasoning: false, contextWindow: 1_500, maxTokens: 256,
+    input: ["text"], reasoning: false, contextWindow: 800, maxTokens: 256,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
   const archive = new Archive();

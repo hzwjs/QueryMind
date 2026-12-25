@@ -6,7 +6,7 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path
 
 const execFileAsync = promisify(execFile);
 
-export type RepositoryContext = {
+type RepositoryContext = {
   name: string;
   available: boolean;
   rootLabel: string;
@@ -60,13 +60,13 @@ export type RepositorySearchResult = {
   message?: string;
 };
 
-export type RepositoryReadResult = {
+type RepositoryReadResult = {
   context: RepositoryContext;
   citation?: RepositoryCitation;
   message?: string;
 };
 
-export type RepositoryTraceResult = RepositorySearchResult & {
+type RepositoryTraceResult = RepositorySearchResult & {
   symbol: string;
 };
 
@@ -92,25 +92,56 @@ type SearchHit = Omit<RepositoryCitation, "excerpt"> & {
   score: number;
 };
 
+type SharedRepositoryCache = {
+  usedAt: number;
+  context?: { expiresAt: number; value: Promise<RepositoryContext> };
+  listing?: { expiresAt: number; rootMtimeMs?: number; loading?: boolean; value: Promise<RepositoryListing> };
+};
+
 const ignoredDirectories = new Set([
   ".git", ".idea", ".serena", ".codex", ".claude", ".pnpm-store", "node_modules", "target", "build", "dist", "output", "logs", "shots", "arthas-output", "deploy", ".archify", ".worktrees", ".cache", ".local", ".test-runtime", "snapshot", "snapshots", "archive", "archives",
 ]);
 const readableExtensions = new Set([".java", ".kt", ".groovy", ".sql", ".xml", ".md", ".yaml", ".yml", ".json", ".properties", ".txt", ".ts", ".tsx", ".js", ".jsx", ".py", ".sh"]);
 const sensitivePathPattern = /(^|[/\\])(?:\.env(?:\..*)?|credentials?|secrets?|private|.*\.(?:pem|key|p12|pfx))$/i;
 const sensitiveLinePattern = /(["']?)(password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)\1\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;]+)/gi;
+const sharedCacheTtlMs = 5_000;
+const sharedCacheLimit = 32;
+const sharedRepositoryCaches = new Map<string, SharedRepositoryCache>();
+
+function sharedRepositoryCache(root: string): SharedRepositoryCache {
+  const existing = sharedRepositoryCaches.get(root);
+  const usedAt = Date.now();
+  if (existing) {
+    existing.usedAt = usedAt;
+    return existing;
+  }
+  if (sharedRepositoryCaches.size >= sharedCacheLimit) {
+    const oldest = [...sharedRepositoryCaches.entries()].sort((left, right) => left[1].usedAt - right[1].usedAt)[0];
+    if (oldest) sharedRepositoryCaches.delete(oldest[0]);
+  }
+  const created = { usedAt };
+  sharedRepositoryCaches.set(root, created);
+  return created;
+}
 
 export class RepositoryExplorer {
   private readonly root: string | undefined;
+  private readonly shared: SharedRepositoryCache | undefined;
   private realRoot: string | undefined;
   private contextCache: Promise<RepositoryContext> | undefined;
-  private fileCache: Promise<RepositoryListing> | undefined;
 
   constructor(root = process.env.QUERYMIND_REPO_ROOT) {
     this.root = root?.trim() ? resolve(root) : undefined;
+    this.shared = this.root ? sharedRepositoryCache(this.root) : undefined;
   }
 
   context(): Promise<RepositoryContext> {
-    return this.contextCache ??= this.inspectContext();
+    if (!this.shared) return this.contextCache ??= this.inspectContext();
+    const now = Date.now();
+    if (!this.shared.context || this.shared.context.expiresAt <= now) {
+      this.shared.context = { expiresAt: now + sharedCacheTtlMs, value: this.inspectContext() };
+    }
+    return this.shared.context.value;
   }
 
   private async inspectContext(): Promise<RepositoryContext> {
@@ -295,7 +326,35 @@ export class RepositoryExplorer {
   }
 
   private listFiles() {
-    return this.fileCache ??= this.files().finally(() => { this.fileCache = undefined; });
+    if (!this.root || !this.shared) return this.files();
+    const shared = this.shared;
+    const now = Date.now();
+    const cached = shared.listing;
+    if (!cached) return this.startListing(now);
+    if (cached.loading) return cached.value;
+    if (cached.expiresAt > now) {
+      return fs.stat(this.root).then(
+        (stat) => {
+          const current = shared.listing;
+          if (!current || current.loading) return current?.value ?? this.startListing(now);
+          if (stat.mtimeMs === cached.rootMtimeMs) return cached.value;
+          return this.startListing(now);
+        },
+        () => this.startListing(now),
+      );
+    }
+    return this.startListing(now);
+  }
+
+  private startListing(now: number) {
+    const value = (async () => {
+      const listing = await this.files();
+      const rootMtimeMs = await fs.stat(this.root!).then((stat) => stat.mtimeMs, () => undefined);
+      this.shared!.listing = { expiresAt: now + sharedCacheTtlMs, rootMtimeMs, value: Promise.resolve(listing) };
+      return listing;
+    })();
+    if (this.shared) this.shared.listing = { expiresAt: now + sharedCacheTtlMs, loading: true, value };
+    return value;
   }
 
   private async files(): Promise<RepositoryListing> {
@@ -646,9 +705,4 @@ export function repositorySummary(result: RepositorySearchResult | RepositoryTra
   if (result.matches.length && result.message) lines.push(result.message);
   if (result.nextOffset !== undefined) lines.push(nextPageHint(result.nextOffset));
   return lines.join("\n");
-}
-
-export function repositoryReadSummary(result: RepositoryReadResult): string {
-  if (!result.citation) return result.message ?? "无法读取仓库文件。";
-  return `${repositoryCitationRef(result.citation)}\n${result.citation.excerpt}`;
 }

@@ -13,10 +13,11 @@ async function temporaryDirectory(t: TestContext) {
   return root;
 }
 
-test("parallel lookups share a file listing, bound reads, and still read current content", async (t) => {
+test("benchmark shared repository listing across explorers and directory invalidation", async (t) => {
   const root = await temporaryDirectory(t);
   for (let i = 0; i < 19; i++) await writeFile(join(root, `sample-${i}.ts`), `marker_value = ${i}`);
   const explorer = new RepositoryExplorer(root);
+  const sibling = new RepositoryExplorer(root);
   const listed = t.mock.method(fs, "readdir");
   const read = fs.readFile;
   let active = 0, peak = 0;
@@ -28,13 +29,20 @@ test("parallel lookups share a file listing, bound reads, and still read current
       return await read(...args);
     } finally { active--; }
   });
-  const [first, second] = await Promise.all([explorer.search({ query: "marker_value" }), explorer.trace({ symbol: "marker_value" })]);
+  const [first, second] = await Promise.all([explorer.search({ query: "marker_value" }), sibling.trace({ symbol: "marker_value" })]);
+  t.diagnostic(`cold shared listing calls ${listed.mock.callCount()}`);
   assert.equal(listed.mock.callCount(), 1);
   assert.ok(peak > 1 && peak <= 16);
   assert.deepEqual(first.matches, second.matches);
   await writeFile(join(root, "sample-2.ts"), "changed_marker = 100");
   const updated = await explorer.search({ query: "changed_marker" });
   assert.equal(updated.matches[0].excerpt, "changed_marker = 100");
+
+  await writeFile(join(root, "sample-added.ts"), "added_marker = 101");
+  const added = await sibling.search({ query: "added_marker" });
+  assert.equal(added.matches[0].path, "sample-added.ts");
+  assert.equal(listed.mock.callCount(), 2);
+  t.diagnostic(`listing calls after directory change ${listed.mock.callCount()}`);
 });
 
 test("search, read and trace return generic repository citations", async (t) => {
