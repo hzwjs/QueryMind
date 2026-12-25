@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
-  ArrowUp, CalendarDays, ChartColumn, ChartPie, ChevronDown, Columns2, TrendingUp, Undo2,
+  ArrowUp, CalendarDays, ChartColumn, ChartPie, ChevronDown, Columns2, Paperclip, TrendingUp, Undo2, X,
 } from "lucide-react";
+import type { ComposerAttachment } from "./input.ts";
 
 export const examples = [
   { icon: TrendingUp, title: "变化趋势", text: "过去 30 天，每天的记录数有什么变化？" },
@@ -34,16 +35,21 @@ type Props = {
   home: boolean;
   draftHint?: string;
   enterprise?: boolean;
+  attachments?: ComposerAttachment[];
+  attachmentError?: string;
+  onFiles?: (files: readonly File[]) => void;
+  onRemoveAttachment?: (id: string) => void;
 };
 
 type DateEdit = { before: string; after: string; start: number; end: number; caret: number };
 
 export function Composer({ input, draft, setDraft, onSubmit, mode, home, restore, restoreLabel = "恢复草稿",
-  draftHint, onUseAsNew, sendDisabled, enterprise }: Props) {
+  draftHint, onUseAsNew, sendDisabled, enterprise, attachments = [], attachmentError,
+  onFiles = () => {}, onRemoveAttachment = () => {} }: Props) {
   const isDraft = mode === "draft";
   const followup = mode === "followup";
   const revision = mode === "revision";
-  const canSend = !isDraft && !sendDisabled && Boolean(draft.trim());
+  const canSend = !isDraft && !sendDisabled && Boolean(draft.trim() || attachments.length);
   const contextLabel = isDraft ? "追问草稿" : revision ? "编辑本次查询" : !home && !followup ? "新问题" : undefined;
   const inputLabel = enterprise ? "企业知识输入" : followup ? "追问" : "数据问题";
   const sendLabel = enterprise ? "交给分析师整理"
@@ -53,6 +59,7 @@ export function Composer({ input, draft, setDraft, onSubmit, mode, home, restore
   const dateEdit = useRef<DateEdit | null>(null);
   const duration = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   useLayoutEffect(() => {
     const field = input.current!;
@@ -113,11 +120,25 @@ export function Composer({ input, draft, setDraft, onSubmit, mode, home, restore
   return <form className={`composer${isDraft ? " composer-draft" : ""}${enterprise ? " composer-enterprise" : ""}`} onSubmit={(event) => {
     event.preventDefault();
     if (canSend) onSubmit();
+  }} onDragOver={(event) => {
+    if (!isDraft && !sendDisabled && event.dataTransfer.types.includes("Files")) event.preventDefault();
+  }} onDrop={(event) => {
+    if (isDraft || sendDisabled || !event.dataTransfer.files.length) return;
+    event.preventDefault();
+    onFiles(Array.from(event.dataTransfer.files));
   }}>
     {contextLabel && <div className="composer-context">
       <label className="composer-label" htmlFor="query-input">{contextLabel}</label>
       {(isDraft || sendDisabled) && <span className="draft-hint" id="draft-hint">{draftHint}</span>}
       {onUseAsNew && <button type="button" className="text-action draft-switch" onClick={onUseAsNew}>在新会话中编辑</button>}
+    </div>}
+    {!!attachments.length && <div className="composer-attachments" aria-label="已添加的附件">
+      {attachments.map((attachment) => <div className="attachment-chip" key={attachment.id}>
+        {attachment.kind === "image" ? <img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt="" /> : <Paperclip aria-hidden />}
+        <span title={attachment.name}>{attachment.name}</span>
+        <button type="button" className="attachment-remove" aria-label={`移除附件 ${attachment.name}`} title={`移除附件 ${attachment.name}`}
+          onClick={() => onRemoveAttachment(attachment.id)}><X aria-hidden /></button>
+      </div>)}
     </div>}
     <textarea id="query-input" ref={input} value={draft} rows={1} autoComplete="off" enterKeyHint={isDraft ? "enter" : "send"}
       autoFocus={home && matchMedia("(hover: hover) and (pointer: fine)").matches}
@@ -129,6 +150,13 @@ export function Composer({ input, draft, setDraft, onSubmit, mode, home, restore
       onChange={(event) => {
         dateEdit.current = null;
         setDraft(event.target.value);
+      }}
+      onPaste={(event) => {
+        if (isDraft || sendDisabled) return;
+        const files = Array.from(event.clipboardData.files);
+        if (!files.length) return;
+        event.preventDefault();
+        onFiles(files);
       }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -149,7 +177,15 @@ export function Composer({ input, draft, setDraft, onSubmit, mode, home, restore
         if (!event.repeat && canSend) event.currentTarget.form?.requestSubmit();
       }}
     />
+    {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
     <div className="composer-actions">
+      <input ref={fileInput} className="sr-only" type="file" multiple accept="image/jpeg,image/png,image/gif,image/webp,.txt,.md,.markdown,.csv,.tsv,.json,.js,.jsx,.ts,.tsx,.css,.html,.xml,.yaml,.yml,.sql,.log,.toml,.ini,.conf,.sh,.py,.java,.go,.rs,.c,.cpp,.h"
+        onChange={(event) => {
+          if (event.target.files?.length) onFiles(Array.from(event.target.files));
+          event.currentTarget.value = "";
+        }} />
+      {!isDraft && !sendDisabled && <button type="button" className="icon-button" aria-label="添加图片或文件" title="添加图片或文件"
+        onClick={() => fileInput.current?.click()}><Paperclip aria-hidden /></button>}
       <div className="time-picker" ref={duration}>
         <button className={home ? "text-action" : "icon-button"} ref={toggle} type="button"
           aria-label="插入时间" title="插入时间" aria-expanded={Boolean(dates)} onClick={() => {

@@ -41,6 +41,13 @@
 .table-nav strong { flex: 1; font-weight: 600; }
 .table-nav .icon-button { border: 1px solid var(--border); }
 .table-nav [aria-disabled="true"] { opacity: .5; cursor: default; background: none; transform: none; }
+.table-actions {
+  display: flex; align-items: center; gap: var(--gap-xs); margin-inline-start: auto;
+  color: var(--secondary); font-size: var(--font-sm);
+}
+.table-actions .text-action { --icon: 16px; padding-inline: var(--gap-sm); font-size: var(--font-sm); }
+.table-action-feedback { min-width: 4em; color: var(--secondary); }
+.table-block .table-actions { margin-block-end: var(--gap-xs); }
 .table-wrap {
   --canvas: var(--paper);
   --edge: color-mix(in srgb, var(--secondary) 18%, transparent);

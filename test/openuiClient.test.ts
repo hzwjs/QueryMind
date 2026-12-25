@@ -36,6 +36,8 @@ test("renders the selected components in layout order with exact data labels", (
   assert.match(markup, /<caption>明细<\/caption>.*<h2[^>]*>分布<\/h2>.*<figcaption>占比<\/figcaption>/);
   assert.match(markup, /<td>0\.001%<\/td>/);
   assert.match(markup, /<b>0\.001%<\/b>/);
+  assert.match(markup, /aria-label="复制表格"/);
+  assert.match(markup, /aria-label="导出 CSV"/);
   assert.doesNotMatch(markup, /metric-card/);
 });
 
@@ -99,6 +101,8 @@ test("renders Chinese prose, inline formatting, lists and GFM tables", () => {
   assert.match(answer, /<ul>\s*<li>查看分组<\/li>\s*<li>核对结果<\/li>\s*<\/ul>/);
   assert.match(answer, /<thead><tr><th scope="col" style="text-align:left">分组<\/th><th scope="col" style="text-align:right">数量<\/th><\/tr><\/thead>/);
   assert.match(answer, /<tbody><tr><td style="text-align:left">A<\/td><td style="text-align:right">6<\/td><\/tr><\/tbody>/);
+  assert.match(answer, /aria-label="复制表格"/);
+  assert.match(answer, /aria-label="导出 CSV"/);
   assert.doesNotMatch(answer, /<details|\| :--- \|/);
 });
 

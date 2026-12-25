@@ -3,6 +3,7 @@ import { createContext, memo, useContext, useId, useLayoutEffect, useRef, useSta
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { z } from "zod/v4";
 import { AnswerText } from "./AnswerText.tsx";
+import { TableActions } from "./TableActions.tsx";
 
 const Heading = defineComponent({
   name: "Heading",
@@ -68,8 +69,10 @@ function ResultTable({ title, headers, rows }: { title: string; headers: string[
     box.scrollBy({ left: direction * box.clientWidth * .8 });
   };
   return <div className="result-table">
-    {overflow && <div className="table-nav">
-      <strong id={titleId}>{title}</strong>
+    <div className="table-nav">
+      {overflow && title && <strong id={titleId}>{title}</strong>}
+      <TableActions title={title} data={{ headers, rows }} />
+      {overflow && <>
       <button className="icon-button" aria-label="向左滚动表格" title="向左滚动"
         aria-disabled={!edges.left} tabIndex={edges.left ? 0 : -1} onClick={() => edges.left && move(-1)}>
         <ChevronLeft aria-hidden />
@@ -78,7 +81,8 @@ function ResultTable({ title, headers, rows }: { title: string; headers: string[
         aria-disabled={!edges.right} tabIndex={edges.right ? 0 : -1} onClick={() => edges.right && move(1)}>
         <ChevronRight aria-hidden />
       </button>
-    </div>}
+      </>}
+    </div>
     <div className="table-wrap" ref={ref} tabIndex={0} role="region" aria-label="结果表格">
       <table aria-labelledby={overflow && title ? titleId : undefined}>
         {!overflow && title && <caption>{title}</caption>}

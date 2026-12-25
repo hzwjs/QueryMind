@@ -1,11 +1,17 @@
 import Markdown, { type Components } from "react-markdown";
+import { useRef } from "react";
 import remarkGfm from "remark-gfm";
+import { TableActions } from "./TableActions.tsx";
 
-const MarkdownTable: NonNullable<Components["table"]> = ({ node: _node, ...props }) => (
-  <div className="table-wrap" tabIndex={0} role="region" aria-label="正文表格">
-    <table {...props} />
-  </div>
-);
+const MarkdownTable: NonNullable<Components["table"]> = ({ node: _node, ...props }) => {
+  const tableRef = useRef<HTMLTableElement>(null);
+  return <div className="table-block">
+    <TableActions tableRef={tableRef} />
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="正文表格">
+      <table ref={tableRef} {...props} />
+    </div>
+  </div>;
+};
 
 const CollapsedMarkdownTable: NonNullable<Components["table"]> = (props) => (
   <details className="answer-table">

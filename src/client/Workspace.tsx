@@ -9,6 +9,7 @@ import { Landscape, Signal } from "./Landscape.tsx";
 import { blankDraft, type Draft, type DraftText } from "./queryRecovery.ts";
 import { canReviseTurn } from "./queryState.ts";
 import { KnowledgeWorkspace, type KnowledgeTarget } from "./KnowledgeWorkspace.tsx";
+import { attachmentQuestion, imagePayload, readAttachments, type ComposerAttachment } from "./input.ts";
 
 function useTheme() {
   const [dark, setDark] = useState(() => {
@@ -204,6 +205,8 @@ function SessionContent({ active, create, fork, sessions, select, historyLocatio
   const { submit, retry, reconnect, stop } = controller;
   const state = controller.getSnapshot();
   const [draft, setDraft] = useState(() => tab.current.draft);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string>();
   const [recoveryNotice, setRecoveryNotice] = useState<ReturnType<typeof tab.saveDraft>>();
   const input = useRef<HTMLTextAreaElement>(null);
   const { phase, question, readOnly } = state;
@@ -261,13 +264,31 @@ function SessionContent({ active, create, fork, sessions, select, historyLocatio
     setDraft(draft.original);
     focusEnd(draft.original.text);
   }
+  async function addFiles(files: readonly File[]) {
+    const result = await readAttachments(files);
+    if (result.items.length) setAttachments((current) => [...current, ...result.items]);
+    setAttachmentError(result.errors.length ? result.errors.join(" ") : undefined);
+  }
+  function removeAttachment(id: string) {
+    setAttachments((current) => current.filter((item) => item.id !== id));
+    setAttachmentError(undefined);
+  }
   function send(text: string, intent: Exclude<ComposerMode, "draft">) {
-    if (busy || readOnly || !text.trim()) return;
+    if (busy || readOnly || (!text.trim() && !attachments.length)) return;
+    const question = attachmentQuestion(text, attachments);
+    const images = imagePayload(attachments);
     if (intent === "revision") {
-      if (canRevise && submit(text, intent)) setDraft(keepFollowupDraft);
+      if (canRevise && submit(question, intent, images, attachments.some(({ kind }) => kind === "text"))) {
+        setDraft(keepFollowupDraft);
+        setAttachments([]);
+      }
       return;
     }
-    if (submit(text, intent)) setDraft(blankDraft);
+    if (submit(question, intent, images, attachments.some(({ kind }) => kind === "text"))) {
+      setDraft(blankDraft);
+      setAttachments([]);
+      setAttachmentError(undefined);
+    }
   }
   function retryQuestion() {
     if (retry()) setDraft(keepFollowupDraft);
@@ -286,6 +307,7 @@ function SessionContent({ active, create, fork, sessions, select, historyLocatio
           把资料交给分析师整理，由它判断哪些内容适合团队复用。发布的条目和选用的原话对获准成员可见。此会话无法访问私聊与业务查询结果。
         </p>}
         <Composer input={input} draft={draft.text} home={home} mode={mode} enterprise={enterprise}
+          attachments={attachments} attachmentError={attachmentError} onFiles={addFiles} onRemoveAttachment={removeAttachment}
           draftHint={readOnly ? "可保留草稿" : mode === "revision" && !canRevise ? "原问答无法继续。可新建会话。" : draftHints[phase]}
           sendDisabled={mode === "revision" && !canRevise}
           onUseAsNew={draft.revision && !canRevise ? () => create(draft.text) : undefined}

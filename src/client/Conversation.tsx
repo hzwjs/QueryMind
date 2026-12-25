@@ -11,6 +11,7 @@ import { canReviseTurn, readOnlyMessage } from "./queryState.ts";
 import type { ReadingPosition } from "./queryRecovery.ts";
 import { TurnAnswer } from "./openui.tsx";
 import { Dialog } from "./Dialog.tsx";
+import type { QueryImage } from "./input.ts";
 
 const phaseLabels = {
   idle: "", restoring: "正在恢复问答", running: "回答中", stopping: "正在停止", completed: "问答完成",
@@ -164,6 +165,12 @@ function CopyButton({ text, label }: { text: () => string; label: string }) {
   </div>;
 }
 
+function answerText(element: HTMLElement) {
+  const copy = element.cloneNode(true) as HTMLElement;
+  copy.querySelectorAll("[data-copy-exclude]").forEach((item) => item.remove());
+  return copy.innerText;
+}
+
 function AnswerActions({ children, retry, quote, fork, getText, hasView }: {
   children: ReactNode; retry?: () => void; quote?: () => void; fork?: () => void; getText?: () => string; hasView: boolean;
 }) {
@@ -190,8 +197,13 @@ function AnswerActions({ children, retry, quote, fork, getText, hasView }: {
   </>;
 }
 
-function Bubble({ text }: { text: string }) {
-  return <div className="bubble"><p>{text}</p></div>;
+function Bubble({ text, images = [] }: { text: string; images?: QueryImage[] }) {
+  return <div className="bubble">
+    <p>{text}</p>
+    {!!images.length && <div className="message-images" aria-label="图片附件">
+      {images.map((image, index) => <img key={`${image.mimeType}-${index}`} src={`data:${image.mimeType};base64,${image.data}`} alt={`图片附件 ${index + 1}`} />)}
+    </div>}
+  </div>;
 }
 
 type TurnActions = {
@@ -236,7 +248,7 @@ const Turn = memo(function Turn({ turn, enterprise, live, actions, onQuote, onFo
   onLearning?: Props["onLearning"];
   turnRef?: Ref<HTMLElement>; latestRef?: Ref<HTMLDivElement>;
 }) {
-  const { question, sources, openui, ref } = turn;
+  const { question, sources, openui, ref, images } = turn;
   const phase = live?.phase ?? "completed";
   const error = live?.error;
   const disconnected = phase === "disconnected";
@@ -258,11 +270,11 @@ const Turn = memo(function Turn({ turn, enterprise, live, actions, onQuote, onFo
 
   return <article className={live ? "current-turn" : "past-turn"} aria-label={live ? "本次问答" : "会话问答"}
     data-turn={turn.id} data-turn-ref={ref} ref={turnRef}>
-    {question && <div className="user-line">
+      {(question || images?.length) && <div className="user-line">
       {editable && <button className="icon-button" title={editLabel} aria-label={editLabel} onClick={actions.onEdit}>
         <PencilLine aria-hidden />
       </button>}
-      <Bubble text={question} />
+      <Bubble text={question} images={live?.images ?? images} />
     </div>}
     <div className="latest" ref={latestRef}>
       <Activity state={activity}>
@@ -271,7 +283,7 @@ const Turn = memo(function Turn({ turn, enterprise, live, actions, onQuote, onFo
         </button>}
         {phase === "completed" && (hasAnswer || retry || quote || fork) &&
           <AnswerActions retry={retry} quote={quote} fork={fork} hasView={Boolean(openui)}
-            getText={hasAnswer ? () => result.current?.innerText ?? turn.answer : undefined}>
+            getText={hasAnswer ? () => result.current ? answerText(result.current) : turn.answer : undefined}>
             {answer}
           </AnswerActions>}
       </Activity>

@@ -3,6 +3,7 @@ import type { RecoveryHistoryPage, RecoverySnapshot, RunReference } from "../../
 import type { KnowledgeCitation } from "../../server/knowledgeTypes.ts";
 import type { LearningCitation } from "../../server/learningTypes.ts";
 import { isSessionRef, type SessionMode } from "./queryRecovery.ts";
+import { imagesFromContent, type QueryImage } from "./input.ts";
 
 type RepositorySource = { path: string; ranges: string[] };
 type QueryError = { message: string; primaryAction?: "edit" | "retry"; parentUnavailable?: true };
@@ -12,6 +13,7 @@ type Transcript = Pick<QueryState, "question" | "answer" | "sources" | "knowledg
     id: number;
     ref?: string;
     startedAt?: number | null;
+    images?: QueryImage[];
   };
 
 export type QueryState = {
@@ -36,6 +38,7 @@ export type QueryState = {
   startedAt: number | null;
   waitStartedAt: number | null;
   waitMs: number;
+  images?: QueryImage[];
 };
 
 type Run = RunReference;
@@ -66,6 +69,8 @@ type Session = {
   stopAccepted?: boolean;
   submissionUnconfirmed?: boolean;
   retryAdmission?: boolean;
+  images?: QueryImage[];
+  allowLarge?: boolean;
 };
 
 const emptyState: QueryState = {
@@ -83,6 +88,7 @@ const emptyState: QueryState = {
 };
 
 const maxRequestBytes = 64 * 1024;
+const attachmentRequestBytes = 36 * 1024 * 1024;
 export const readOnlyMessage = "原查询可能正在执行。此会话仅供查看。";
 
 export function canReviseTurn(phase: QueryState["phase"]) {
@@ -360,6 +366,7 @@ export function createQueryController({ post, openEvents, recovery }: Transport)
       id: known[offset + index]?.id ?? ++nextId,
       ref: isSessionRef(ref) ? ref : undefined,
       startedAt, waitMs, question: transcript.question, answer: transcript.answer,
+      images: imagesFromContent(transcript.content),
       openui: transcript.openui, sources: repositorySources(transcript.evidence),
       knowledge: knowledgeCitations((transcript as { knowledge?: unknown }).knowledge),
       learning: learningCitations(transcript.learning),
@@ -453,11 +460,14 @@ export function createQueryController({ post, openEvents, recovery }: Transport)
       mode = snapshot.mode;
       recovery.setMode?.(mode);
       current.parent = isRun(snapshot.parent) ? snapshot.parent : undefined;
+      current.images = imagesFromContent(snapshot.content);
+      current.allowLarge = Array.isArray(snapshot.content);
       current.submissionUnconfirmed = false;
       // Recovery returns a suffix of the conversation. Match the visible suffix on reconnect.
       prior = restoreTranscripts(snapshot.previous, known);
       const base: QueryState = {
         ...emptyState, question: snapshot.question, id: existingId ?? ++nextId, ref, startedAt: snapshot.startedAt, waitMs: snapshot.waitMs,
+        images: current.images,
         readOnly: snapshot.readOnly, retryable: !snapshot.readOnly && (!snapshot.hasParent || Boolean(current.parent)),
         historyPending: Boolean(snapshot.olderRef),
         historyUnavailable: !snapshot.olderRef && (snapshot.previous[0]?.hasParent ?? snapshot.hasParent) ? true : undefined,
@@ -468,6 +478,7 @@ export function createQueryController({ post, openEvents, recovery }: Transport)
         const { answer, evidence, openui } = snapshot.published;
         publish({
           ...base, phase: "completed", answer, sources: repositorySources(evidence),
+          images: imagesFromContent(snapshot.content ?? snapshot.published.content),
           openui: openui ?? null, viewUnavailable: openui === null,
           knowledge: knowledgeCitations((snapshot.published as { knowledge?: unknown }).knowledge),
           learning: learningCitations(snapshot.published.learning),
@@ -515,21 +526,22 @@ export function createQueryController({ post, openEvents, recovery }: Transport)
     return true;
   }
 
-  function start(input: string, parent?: Run, keepDraft = false, recoveryRef = recovery?.newRef()) {
+  function start(input: string, parent?: Run, keepDraft = false, recoveryRef = recovery?.newRef(), images?: QueryImage[], allowLarge = false) {
     const options = recovery?.draftOptions?.();
-    const body = JSON.stringify({ question: input, parent, recoveryRef, mode,
+    const body = JSON.stringify({ question: input, ...(images?.length ? { images } : {}), ...(allowLarge ? { allowLarge: true } : {}), parent, recoveryRef, mode,
       pinned: recoveryRef && options?.pinned, fork: parent && options?.fork });
-    if (keepDraft && new TextEncoder().encode(body).byteLength > maxRequestBytes) {
+    if (keepDraft && new TextEncoder().encode(body).byteLength > (images?.length || allowLarge ? attachmentRequestBytes : maxRequestBytes)) {
       publish({ ...state, error: submissionFailure(413, Boolean(parent)) });
       return false;
     }
     release();
     const restoreEntry = recovery?.begin(recoveryRef, keepDraft);
-    const current: Session = { cursor: 0, parent, recoveryRef };
+    const current: Session = { cursor: 0, parent, recoveryRef, images, allowLarge };
     session = current;
     const startedAt = Date.now();
     publish({
       ...emptyState, phase: "running", question: input, startedAt, waitStartedAt: startedAt, id: ++nextId,
+      images,
       previous: prior, ref: recoveryRef, historyPending: Boolean(historyRequest),
       historyUnavailable: prior.length ? state.historyUnavailable : undefined,
     });
@@ -543,32 +555,32 @@ export function createQueryController({ post, openEvents, recovery }: Transport)
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    submit(text: string, intent?: SubmitIntent) {
+    submit(text: string, intent?: SubmitIntent, images?: QueryImage[], allowLarge = false) {
       const input = text.trim();
       if (!input || state.readOnly) return;
       if (intent === "revision") {
         if (canReviseTurn(state.phase) && session && state.question && state.retryable !== false && !state.error?.parentUnavailable) {
           const ref = session.retryAdmission && input === state.question ? session.recoveryRef : undefined;
-          return start(input, session.parent, true, ref);
+          return start(input, session.parent, true, ref, images, allowLarge);
         }
         return;
       }
       if (intent === "followup") {
         if (state.phase !== "completed" || !session?.run) return;
-        const { id, ref, question, answer, sources, knowledge, learning, startedAt, openui, waitMs, viewUnavailable } = state;
+        const { id, ref, question, answer, sources, knowledge, learning, startedAt, openui, waitMs, viewUnavailable, images: priorImages } = state;
         prior = [...prior, { id, ref, question, answer, sources, knowledge, learning, startedAt,
-          openui: viewUnavailable ? null : openui ?? undefined, waitMs }];
-        return start(input, session.run);
+          images: priorImages, openui: viewUnavailable ? null : openui ?? undefined, waitMs }];
+        return start(input, session.run, false, undefined, images, allowLarge);
       }
       if (state.phase === "running" || state.phase === "stopping" || state.phase === "restoring" || state.phase === "disconnected") return;
       abortHistoryRestore();
       prior = [];
-      return start(input);
+      return start(input, undefined, false, undefined, images, allowLarge);
     },
     retry(id = state.id) {
       if ((state.phase !== "completed" && !canReviseTurn(state.phase)) || !session ||
           id !== state.id || !state.question || state.readOnly || state.retryable === false || state.error?.parentUnavailable) return;
-      return start(state.question, session.parent, true, session.retryAdmission ? session.recoveryRef : undefined);
+      return start(state.question, session.parent, true, session.retryAdmission ? session.recoveryRef : undefined, session.images, session.allowLarge);
     },
     stop,
     reconnect() {
