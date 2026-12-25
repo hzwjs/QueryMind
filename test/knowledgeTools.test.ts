@@ -59,6 +59,7 @@ function content(request: Request) {
 async function pi(
   t: TestContext, archive: Archive | undefined, mode: Mode,
   respond: (request: Request, index: number) => Call | string,
+  extensionOptions: Parameters<typeof createQueryMindExtension>[2] = {},
 ) {
   const requests: Request[] = [];
   const errors: unknown[] = [];
@@ -94,7 +95,7 @@ async function pi(
   })));
   const registry = createRegistry();
   const active = new Map<ConversationId, TurnTools>();
-  registry.install(createQueryMindExtension(active, mode));
+  registry.install(createQueryMindExtension(active, mode, extensionOptions));
   const harness = await Harness.open(new MemoryStorage(), { models, registry, settings: {
     stream: { maxRetries: 0 },
   } }, BACKGROUND_CONTEXT);
@@ -117,6 +118,16 @@ async function pi(
   };
 }
 
+test("observer Agent receives conversation reading and knowledge_write only", async (t) => {
+  const runtime = await pi(t, undefined, "durable", (request) => {
+    assert.ok(request.tools);
+    assert.deepEqual(request.tools.map(({ function: { name } }) => name).sort(), ["knowledge_write", "memory_read"]);
+    return answer;
+  }, { learning: "background", role: "observer" });
+  await runtime.run();
+  assert.equal(runtime.requests.length, 1);
+});
+
 for (const storage of ["memory", "durable", "enterprise"] as const) {
   test(`Pi registers the permitted tool set for ${storage} conversations`, async (t) => {
     const runtime = await pi(t, undefined, storage, (request) => {
@@ -127,7 +138,22 @@ for (const storage of ["memory", "durable", "enterprise"] as const) {
       const allowed = [...common, ...(storage === "enterprise" ? [] : database), ...(storage === "durable" ? ["memory_search"] : []),
         ...(storage === "memory" ? [] : names)];
       assert.deepEqual(tools.sort(), allowed.sort());
-      assert.deepEqual(request.messages.map(({ role, content }) => ({ role, content })), [{ role: "user", content: question }]);
+      const systemMessages = request.messages.filter(({ role }) => role === "system");
+      assert.equal(systemMessages.length, 1);
+      assert.match(systemMessages[0]!.content, /组织用户可见回答/);
+      assert.match(systemMessages[0]!.content, /默认面向非技术人员/);
+      assert.match(systemMessages[0]!.content, /不得猜测技术名称的业务含义/);
+      assert.match(systemMessages[0]!.content, /视图中的列名和单元格同样遵循技术名称规则/);
+      assert.match(systemMessages[0]!.content, /状态码没有有据的业务名称时/);
+      assert.match(systemMessages[0]!.content, /正文和视图都禁止出现原始代码/);
+      assert.match(systemMessages[0]!.content, /正文不要完整重复视图中的明细/);
+      assert.match(systemMessages[0]!.content, /标题、说明和表格分行组织/);
+      assert.match(systemMessages[0]!.content, /标题独占一行，表格或图表放在后续独立行/);
+      assert.match(systemMessages[0]!.content, /heading 不得与 table 或 chart 放在同一 items 数组/);
+      assert.match(systemMessages[0]!.content, /标题与说明分别独占一行，表格和图表分别独占一行/);
+      assert.doesNotMatch(systemMessages[0]!.content, /created_at|申请时间/);
+      assert.deepEqual(request.messages.filter(({ role, content }) => role === "user" && content === question),
+        [{ role: "user", content: question }]);
       const rangeFields = ["mode", "start", "end", "query"];
       for (const { function: { name, parameters } } of request.tools) {
         const read = parameters?.properties?.read;
@@ -138,6 +164,10 @@ for (const storage of ["memory", "durable", "enterprise"] as const) {
         assert.deepEqual(Object.keys(read.properties ?? {}).sort(), expected.sort(), name);
       }
       const descriptions = new Map(request.tools.map(({ function: { name, description } }) => [name, description]));
+      if (storage !== "enterprise") {
+        assert.match(descriptions.get("render_openui") ?? "", /heading 不得与 table 或 chart 放在同一 items 数组/);
+        assert.match(descriptions.get("render_openui") ?? "", /表格列名和单元格禁止出现原始字段名、表名、状态码和内部代码/);
+      }
       const catalog = descriptions.get("schema_databases");
       const schema = descriptions.get("schema_search");
       assert.ok(catalog && schema);

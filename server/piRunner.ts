@@ -17,6 +17,7 @@ import {
 } from "./piStorage.ts";
 import { createQueryMindExtension, TurnTools, type RunCallbacks } from "./piTools.ts";
 import type { TurnOutput } from "./types.ts";
+import type { PiUserInput } from "./userInput.ts";
 
 export type PiBranch = { release(): void };
 
@@ -40,7 +41,7 @@ class PiSession {
   }
 }
 
-async function openRuntime(storage: Storage, enterprise = false, learning?: { now: () => number }): Promise<PiRuntime> {
+async function openRuntime(storage: Storage, enterprise = false, learning?: { now: () => number; role?: "observer" }): Promise<PiRuntime> {
   const active = new Map<ConversationId, TurnTools>();
   const verify = (signal?: AbortSignal) => {
     if (learning) return Promise.all([...active.values()].map((tools) => tools.reads.waitForPermit(signal))).then(() => {});
@@ -72,9 +73,11 @@ async function openRuntime(storage: Storage, enterprise = false, learning?: { no
   }
   const registry = createRegistry();
   const mode = enterprise ? "enterprise" : storage instanceof MemoryStorage ? "memory" : "durable";
-  registry.install(createQueryMindExtension(active, mode, learning ? { learning: "background" }
+  registry.install(createQueryMindExtension(active, mode, learning?.role === "observer"
+    ? { learning: "background", role: "observer" }
+    : learning ? { learning: "background" }
     : mode === "memory" ? undefined : { learning: "foreground" }));
-  if (learning) registry.install(piLearningExtension);
+  if (learning && learning.role !== "observer") registry.install(piLearningExtension);
   const harness = await Harness.open(storage, { models, registry, now: learning?.now }, BACKGROUND_CONTEXT);
   return { harness, agent: { ...agent, thinkingLevel: agent.thinkingLevel ?? null }, active };
 }
@@ -105,7 +108,7 @@ export class PiRunner {
     return this.rawAnswer;
   }
 
-  async run(question: string, callbacks: RunCallbacks, parent?: PiBranch): Promise<TurnOutput> {
+  async run(question: PiUserInput, callbacks: RunCallbacks, parent?: PiBranch): Promise<TurnOutput> {
     if (this.admission || this.closing) throw new Error("该运行已使用。");
     this.tools.start(callbacks);
     this.admission = this.admit(question, parent);
@@ -176,7 +179,7 @@ export class PiRunner {
     return this.closing ??= this.dispose();
   }
 
-  private async admit(question: string, parent?: PiBranch): Promise<Submission | undefined> {
+  private async admit(question: PiUserInput, parent?: PiBranch): Promise<Submission | undefined> {
     if (this.stopping) return;
     const point = parent ? branchPoints.get(parent) : undefined;
     if (parent && !point) throw new Error("上轮回答已过期。");
@@ -184,7 +187,8 @@ export class PiRunner {
       const options = this.durable;
       if (point && (!("file" in point) || point.file !== resolve(options.file))) throw new Error("上轮回答位置不匹配。");
       const accepted = await admitPiInput({ ...options, parent: options.parent ?? point?.position },
-        question, this.tools, (storage) => openRuntime(storage, options.archive?.knowledge?.mode === "enterprise"),
+        question, this.tools, (storage) => openRuntime(storage, options.archive?.knowledge?.mode === "enterprise",
+          options.role ? { now: Date.now, role: options.role } : undefined),
         () => Boolean(this.stopping));
       if (!accepted) return undefined;
       this.conversation = accepted.conversation;

@@ -1,6 +1,6 @@
 # 系统架构与查询时序
 
-[项目首页](../README.md) · [DBX 接入](dbx.md) · [OpenUI 工具](openui.md) · [验证与排障](validation.md) · [项目约束](../AGENTS.md)
+[项目首页](../README.md) · [DBX 接入](dbx.md) · [服务器部署](../deploy/README.md) · [OpenUI 工具](openui.md) · [验证与排障](validation.md) · [项目约束](../AGENTS.md)
 
 ## 当前架构
 
@@ -14,7 +14,8 @@ Pi Durable 管理原文、上下文、分支、任务和取消。Agent 判断业
 | `server/app.ts` | 提供 REST、SSE、停止、恢复、会话目录、知识和学习接口，核对同源 Cookie、归属与访问范围 |
 | `server/piRunner.ts`、`server/piStorage.ts` | 打开 Pi Durable 运行时，受理输入或后台继续任务，创建分支，保存提交位置并执行取消 |
 | `server/piTools.ts`、`server/agentRead.ts` | 注册工具，保存获准原件，按 Agent 选择的范围组装模型请求，记录执行、校验、知识和学习回执 |
-| `server/conversationStore.ts` | 维护目录、访问范围、进度、附件、执行记录、历史索引、知识存储和学习存储 |
+| `server/conversationStore.ts` | 维护目录、访问范围、进度、附件、执行记录、历史索引、知识存储、学习存储和观察任务 |
+| `server/observerHost.ts`、`server/observerStore.ts` | 接收已发布会话，调度观察者后台运行，核对来源权限并把未完成任务重新排队 |
 | `server/dbxMcpClient.ts`、`repositoryExplorer.ts` | 访问 DBX 和获准仓库。DBX 负责连接、租户和行权限，仓库工具负责路径边界与脱敏 |
 
 个人持久会话注册 15 个工具，企业知识会话注册 11 个工具，临时内存会话注册 10 个工具。企业知识会话不注册业务 SQL、结果校验和 OpenUI 工具。工具清单由 `createQueryMindExtension` 按会话模式组合，不能从工具数量推断 Agent 的分析步骤。
@@ -57,6 +58,10 @@ Pi Durable 管理原文、上下文、分支、任务和取消。Agent 判断业
 
 ## 回答与附件
 
+### 用户输入附件
+
+输入框遵循 Pi 的用户消息契约。JPEG、PNG、GIF 和 WebP 图片以 `ImageContent` 传给模型，单张图片上限 6 MiB，单轮最多 4 张。文本文件会在浏览器读取后作为文本块拼入问题，支持常见的纯文本、Markdown、CSV、JSON、代码和配置文件，单文件上限 2 MiB。PDF、Office 文档和其他二进制文件没有 Pi 通用文件块，输入框会拒绝这些类型。图片能否被模型理解取决于所选模型的 `input` 能力。
+
 Agent 可以用文字作答、提出问题，或在查询后用文字解释结果。用户答复是新一轮普通消息。下图展示用户补充范围后请求图表的一个例子。
 
 [![用户在对话中补充范围。新一轮读取表结构、提交 SQL、校验结果并生成图表。](diagrams/query-flow.svg)](diagrams/query-flow.png)
@@ -96,6 +101,12 @@ Agent 按实际结果选择组件、顺序、并排关系、单位和精度。�
 - `sources` 接受 `question`、获准原件的 `ref` 或笔记标识。修订时可用本笔记标识沿用当前依据，或通过 `knowledge_read` 的回执选用旧版依据。关联其他笔记固定条目、版本和可选的原件序号。引用标识不会授予新权限。
 - [持久存储](../server/knowledgeStore.ts) 在同一 SQLite 事务中发布回答位置和待提交版本。写入工具按调用标识识别本轮重复提交。并发版本冲突返回双方获准查看的差异，Agent 决定是否修改。工具执行后才出现的冲突会阻止整轮发布。失败、停止及缺少 Pi 完成记录的中断不会发布暂存知识。
 - 应用记录会话接触过的笔记及其依赖，涵盖版本说明、关联依据、分支和历史检索。撤回、删除或个人排除后，相关条目、派生内容、索引、旧分支和在途发布一并受限。服务停止受影响的运行，向模型发送请求前复核权限。创建者可从工作区查看撤回版本并回退。删除移除知识版本，原会话保留在受保护的 Pi 存储中，介质擦除属于部署方的数据保留管理。
+
+## 会话观察与知识沉淀
+
+`ObserverHost` 在前台回答发布后接收一项观察任务。观察者使用独立的后台 Pi 运行，读取 `memory_read` 目录中的获准会话原件，判断是否存在适合跨会话复用的内容，并沿用普通 `knowledge_write` 发布个人或企业知识。观察运行不进入会话目录、SSE 或前台回答。
+
+观察者工具只包含 `memory_read` 与 `knowledge_write`。它没有仓库、Schema、SQL、结果校验、视图、知识检索、知识读取或学习安排工具。业务 Agent 仍按普通流程使用 `knowledge_search` 和 `knowledge_read`，系统没有观察者专用检索入口或专用知识空间。服务重启会把未完成观察任务重新排队，重新核对原会话与来源权限后运行。
 
 ## 空闲学习与恢复
 

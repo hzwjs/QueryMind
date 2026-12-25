@@ -7,6 +7,7 @@ import { DbxMcpClient } from "./dbxMcpClient.ts";
 import { KnowledgeError, KnowledgeStore, type Origin, type OriginField } from "./knowledgeStore.ts";
 import type { KnowledgeChange, KnowledgeScope, KnowledgeSource } from "./knowledgeTypes.ts";
 import { LearningStore, type LearningFinish, type LearningSelection, type LearningTask } from "./learningStore.ts";
+import { ObserverStore, type ObserverTask } from "./observerStore.ts";
 import { sourceInfo } from "./agentRead.ts";
 import {
   ancestors, category, excerpt, HistoryIndex, literalMatches, memoryBounds, pointers, publication,
@@ -20,6 +21,7 @@ import {
   historySpans, historyText, projectHistorySpans, type HistorySpan, type QueryReceipt, type ReadSource, type ReadSourceInfo, type TurnArchive,
 } from "./turnArchive.ts";
 import type { MvpEvent, MvpResult } from "./types.ts";
+import { parsePiInput, samePiInput, serializePiInput, type PiUserInput } from "./userInput.ts";
 
 type State = "pending" | "running" | "stopping" | "published" | "failed" | "stopped" |
   "stop_unconfirmed" | "interrupted" | "execution_unconfirmed";
@@ -40,11 +42,13 @@ export type StoredRun = {
   state: State;
   code: string | null;
   pendingQuestion: string | null;
+  pendingContent?: string | null;
   conversationId: string | null;
   submissionId: string | null;
   answerId: string | null;
 };
 type Attachment = { result?: MvpResult; evidence: PublishedRecovery["evidence"]; hasView?: boolean };
+type OriginArchive = { knowledge?: { mode: KnowledgeScope }; readSource(id: string): Promise<ReadSource | undefined> };
 
 function original(row: StoredRun, kind: string, text: string, data?: JsonValue): ReadSource {
   return { id: row.id + "/" + kind, kind, text, toolCallId: row.id, completeness: "complete", data };
@@ -67,7 +71,7 @@ const visibleInHistory = `r.background=0 AND r.deleted=0
   AND NOT EXISTS (SELECT 1 FROM knowledge_uses u JOIN knowledge_denials d ON d.id=u.id
     WHERE u.runId=r.id AND d.scope=r.scope AND d.owner IN ('',r.owner))`;
 const projection = `id,owner,tree,ref,parentId,title,startedAt,waitMs,state,code,mode,background,
-  pinned,deleted,entry,pendingQuestion,conversationId,submissionId,answerId`;
+  pinned,deleted,entry,pendingQuestion,pendingContent,conversationId,submissionId,answerId`;
 
 export function positionOf(run: StoredRun): PiPosition | undefined {
   const { conversationId, submissionId, answerId } = run;
@@ -85,6 +89,7 @@ function currentScope(key: Buffer) {
     "data-access", env.QUERYMIND_ACCESS_SCOPE, env.QUERYMIND_MODE === "fixture",
     env.DBX_MCP_COMMAND, env.DBX_MCP_ARGS, env.DBX_MCP_TOOL,
     env.DBX_CONNECTION_ID, env.DBX_CONNECTION_NAME, env.DBX_DATABASE, env.DBX_DATABASES,
+    env.DBX_DATA_DIR, env.DBX_SECRET_KEY_FILE,
     repo ? existsSync(repo) ? realpathSync(repo) : { unavailable: resolve(repo) } : null,
   ])).digest("base64url");
 }
@@ -115,6 +120,7 @@ export class ConversationStore {
   private readonly searchIndex: HistoryIndex;
   readonly knowledge: KnowledgeStore;
   readonly learning: LearningStore;
+  readonly observer: ObserverStore;
   private readonly lock: DatabaseSync;
   private readonly scope: string;
   private readonly key: Buffer;
@@ -143,7 +149,7 @@ export class ConversationStore {
           id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner TEXT NOT NULL, tree TEXT NOT NULL,
           ref TEXT NOT NULL, parentId TEXT REFERENCES runs(id), title TEXT NOT NULL,
           startedAt INTEGER NOT NULL, waitMs INTEGER NOT NULL DEFAULT 0,
-          state TEXT NOT NULL, code TEXT, pendingQuestion TEXT, conversationId TEXT, submissionId TEXT, answerId TEXT,
+          state TEXT NOT NULL, code TEXT, pendingQuestion TEXT, pendingContent TEXT, conversationId TEXT, submissionId TEXT, answerId TEXT,
           blocked INTEGER NOT NULL DEFAULT 0, attachment TEXT, resultId TEXT, viewSourceId TEXT,
           UNIQUE(scope, owner, ref)
         ) STRICT;
@@ -173,6 +179,9 @@ export class ConversationStore {
       const columns = this.db.prepare("PRAGMA table_info(runs)").all();
       if (!columns.some(({ name }) => name === "mode")) {
         this.db.exec("ALTER TABLE runs ADD COLUMN mode TEXT CHECK(mode IS NULL OR mode='enterprise')");
+      }
+      if (!columns.some(({ name }) => name === "pendingContent")) {
+        this.db.exec("ALTER TABLE runs ADD COLUMN pendingContent TEXT");
       }
       if (!columns.some(({ name }) => name === "background")) {
         this.db.exec("ALTER TABLE runs ADD COLUMN background INTEGER NOT NULL DEFAULT 0 CHECK(background IN (0,1))");
@@ -205,6 +214,15 @@ export class ConversationStore {
           const position = positionOf(run);
           return position && await readPiLearningAnswer(this.file(run), position);
         },
+      });
+      this.observer = new ObserverStore(this.db, this.scope, this.now, {
+        atomic: (operation) => this.commit(operation),
+        currentAccess: () => this.hasCurrentAccess(),
+        findRun: (owner, id) => this.internalRun(owner, id),
+        visible: (run) => this.canOpen(run),
+        allowedOrigin: (run, origin) => this.learningOriginAllowed(run, origin),
+        claim: (task) => this.claimObserver(task),
+        interrupt: (run) => this.finish(run, run.state === "stopping" ? "stop_unconfirmed" : "interrupted", "observer_interrupted", true),
       });
       this.searchIndex = new HistoryIndex(this.db);
       this.discardRevokedDrafts();
@@ -257,6 +275,7 @@ export class ConversationStore {
         )`).run(this.scope);
       }
       this.learning.invalidatePreviousScopes();
+      this.observer.invalidatePreviousScopes();
     });
   }
 
@@ -368,6 +387,7 @@ export class ConversationStore {
         this.searchIndex.forget(current.id);
         removed.push({ id: current.id, ref: current.ref });
       }
+      this.observer.cancelForRuns(removed.map(({ id }) => id));
       return { removed };
     });
   }
@@ -416,7 +436,7 @@ export class ConversationStore {
 
   // Resolve only archive capabilities visible in this turn. A search alias
   // is pinned to its original publication, not to the result list or excerpt.
-  private async resolveOrigin(archive: TurnArchive, ref: string, field: OriginField): Promise<Origin | undefined> {
+  private async resolveOrigin(archive: OriginArchive, ref: string, field: OriginField): Promise<Origin | undefined> {
     const source = await archive.readSource?.(ref);
     if (!source) return;
     // An accessible discovery receipt can identify its contract without
@@ -817,7 +837,7 @@ export class ConversationStore {
   }
 
   claim(owner: string, ref: string, question: string, parent?: StoredRun, mode: StoredRun["mode"] = parent?.mode,
-    { pinned, fork }: { pinned?: boolean; fork?: boolean } = {}) {
+    { pinned, fork }: { pinned?: boolean; fork?: boolean } = {}, content: PiUserInput = question) {
     if (parent && (parent.background || parent.owner !== owner || !positionOf(parent) || this.readOnly(parent.tree) ||
       !this.canOpen(parent) || (parent.mode ?? null) !== (mode ?? null))) throw new Error("原回答无法续接。");
     const id = randomUUID();
@@ -828,9 +848,9 @@ export class ConversationStore {
       const currentEntry = latestParent && this.isSessionEntry(latestParent) ? latestParent : undefined;
       const continued = fork ? undefined : currentEntry;
       const title = continued?.title ?? Array.from(question).slice(0, 80).join("");
-      this.db.prepare(`INSERT INTO runs(id,scope,owner,tree,ref,parentId,title,startedAt,state,pendingQuestion,mode,pinned)
-        VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)`).run(id, this.scope, owner, parent?.tree ?? id, ref,
-        parent?.id ?? null, title, this.now(), question, mode ?? null, Number(Boolean(pinned || continued?.pinned)));
+      this.db.prepare(`INSERT INTO runs(id,scope,owner,tree,ref,parentId,title,startedAt,state,pendingQuestion,pendingContent,mode,pinned)
+        VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?)`).run(id, this.scope, owner, parent?.tree ?? id, ref,
+        parent?.id ?? null, title, this.now(), question, serializePiInput(content), mode ?? null, Number(Boolean(pinned || continued?.pinned)));
       if (continued?.entry === "retained" || continued?.pinned) {
         this.db.prepare("UPDATE runs SET entry=NULL,pinned=0 WHERE id=?").run(continued.id);
       }
@@ -853,6 +873,54 @@ export class ConversationStore {
     const run = this.internalRun(task.owner, id)!;
     this.knowledge.inherit(run, inherited);
     return run;
+  }
+
+  private claimObserver(task: ObserverTask) {
+    const id = randomUUID();
+    this.db.prepare(`INSERT INTO runs(id,scope,owner,tree,ref,parentId,title,startedAt,state,mode,background)
+      VALUES(?,?,?,?,?,?,?,?, 'pending', ?, 1)`).run(
+      id, this.scope, task.owner, id, id, null, "观察会话", this.now(), task.scope === "enterprise" ? "enterprise" : null,
+    );
+    return this.internalRun(task.owner, id)!;
+  }
+
+  async queueObserver(source: StoredRun) {
+    const current = this.internalRun(source.owner, source.id);
+    if (!current || current.background || current.state !== "published" || !this.canOpen(current)) return;
+    const archive: OriginArchive = {
+      knowledge: { mode: current.mode === "enterprise" ? "enterprise" : "personal" },
+      readSource: (ref: string) => this.publishedSource(current, ref),
+    };
+    const rows = [...this.ancestors(current), current];
+    const refs = new Set<string>();
+    const selections: LearningSelection[] = [];
+    for (const row of rows) {
+      for (const ref of [row.id + "/user", row.id + "/assistant"]) refs.add(ref);
+      for (const item of this.availableCatalog(row)) refs.add(item.ref);
+    }
+    for (const ref of refs) {
+      try {
+        const origin = await this.resolveOrigin(archive, ref, "sources[0]");
+        if (origin) selections.push({ ref, origin });
+      } catch (error) {
+        if (!(error instanceof KnowledgeError)) throw error;
+      }
+    }
+    return this.observer.enqueue(current, selections);
+  }
+
+  private async publishedSource(run: StoredRun, ref: string): Promise<ReadSource | undefined> {
+    const rows = [...this.ancestors(run), run];
+    const row = rows.find((item) => ref.startsWith(item.id + "/"));
+    if (!row) return;
+    const kind = ref.slice(row.id.length + 1);
+    if (kind === "user" || kind === "assistant") {
+      const turn = await this.turn(row);
+      return original(row, kind, kind === "user" ? turn.question : turn.answer);
+    }
+    const stored = this.db.prepare("SELECT source FROM sources WHERE runId=? AND id=?").get(row.id, ref);
+    if (stored) return JSON.parse(String(stored.source)) as ReadSource;
+    return attachments(row, this.attachment(row).result).find((item) => item.id === ref);
   }
 
   admitted(run: StoredRun, admission: PiAdmission) {
@@ -951,6 +1019,38 @@ export class ConversationStore {
     });
   }
 
+  publishObserver(run: StoredRun, position: PiPosition) {
+    if (!run.background) return false;
+    return this.commit(() => {
+      const current = this.internalRun(run.owner, run.id);
+      const task = current && this.observer.forRun(current);
+      if (!current || !task || current.tree !== run.tree || !this.observer.authorized(task.id)) return false;
+      const published = positionOf(current);
+      if (published) return published.conversationId === position.conversationId &&
+        published.submissionId === position.submissionId && published.answerId === position.answerId;
+      const updated = this.db.prepare(`UPDATE runs SET state='published',answerId=?,waitMs=?
+        WHERE id=? AND state='running' AND conversationId=? AND submissionId=?`)
+        .run(position.answerId, this.elapsed(run), run.id, position.conversationId, position.submissionId);
+      if (!updated.changes) return false;
+      this.knowledge.publish(run);
+      this.db.prepare("UPDATE observer_jobs SET status='completed',updatedAt=? WHERE scope=? AND runId=?")
+        .run(this.now(), this.scope, run.id);
+      return true;
+    });
+  }
+
+  finishObserver(run: StoredRun, status: "failed" | "interrupted") {
+    if (!run.background) return;
+    return this.commit(() => {
+      const task = this.observer.forRun(run);
+      const current = this.internalRun(run.owner, run.id);
+      if (!task || !current || positionOf(current)) return;
+      this.finish(run, status);
+      this.db.prepare("UPDATE observer_jobs SET status=?,updatedAt=? WHERE scope=? AND runId=?")
+        .run(status, this.now(), this.scope, run.id);
+    });
+  }
+
   finishLearning(run: StoredRun, status: LearningFinish, code?: string) {
     if (!run.background) return;
     return this.commit(() => {
@@ -987,7 +1087,10 @@ export class ConversationStore {
 
   async turn(run: StoredRun): Promise<PiTurn> {
     const position = positionOf(run);
-    if (!position) return { question: run.pendingQuestion ?? "", answer: "" };
+    if (!position) {
+      const content = parsePiInput(run.pendingContent);
+      return { question: run.pendingQuestion ?? "", answer: "", ...(content === undefined ? {} : { content }) };
+    }
     const [entry] = await readPiTurns(this.file(run), [position]);
     if (!entry) throw new Error("会话原文不可用。");
     return entry;
@@ -1054,7 +1157,7 @@ export class ConversationStore {
     this.assertVisible(run);
     const common = { ...history, run: this.reference(run), hasParent: Boolean(run.parentId), ...(run.mode ? { mode: run.mode } : {}),
       parent: parent && this.reference(parent), readOnly: this.readOnly(run.tree),
-      question: turn.question, startedAt: run.startedAt, waitMs: run.waitMs };
+      question: turn.question, content: turn.content, startedAt: run.startedAt, waitMs: run.waitMs };
     return positionOf(run)
       ? { ...common, published: this.transcript(run, turn) }
       : { ...common, events: await this.events(run, turn),
@@ -1134,10 +1237,12 @@ export class ConversationStore {
           this.finish(run, "failed", record.reason, record.treeBusy);
           continue;
         }
-        if (record?.state === "done" && record.position && record.question === run.pendingQuestion) {
+        if (record?.state === "done" && record.position && record.question === run.pendingQuestion &&
+          samePiInput(record.content ?? record.question, parsePiInput(run.pendingContent) ?? run.pendingQuestion)) {
           if (this.publish(run, record.position, record.answer)) continue;
         }
-        if (record?.state === "pending" && record.question === run.pendingQuestion && this.hasCurrentAccess()) {
+        if (record?.state === "pending" && record.question === run.pendingQuestion &&
+          samePiInput(record.content ?? record.question, parsePiInput(run.pendingContent) ?? run.pendingQuestion) && this.hasCurrentAccess()) {
           const current = this.byId(run.owner, run.id);
           const sent = this.db.prepare("SELECT 1 FROM executions WHERE runId=? LIMIT 1").get(run.id);
           // Close only an identifiable in-flight generation. Pi must confirm
@@ -1174,12 +1279,17 @@ export class ConversationStore {
 
   archive(run: StoredRun): TurnArchive {
     let groupedHistory: HistorySpan[] = [];
-    const task = () => run.background ? this.learning.forRun(run) : undefined;
+    const learningTask = () => run.background ? this.learning.forRun(run) : undefined;
+    const observerTask = () => run.background ? this.observer.forRun(run) : undefined;
+    const task = () => observerTask() ?? learningTask();
     const checkAccess = () => {
       if (!this.canOpen(run)) throw new KnowledgeError("knowledge_unavailable", "会话资料的访问权限发生变化。");
       if (run.background) {
         const linked = task();
-        if (!linked || !linked.wake || !["running", "pausing", "paused"].includes(linked.status) || !this.learning.authorized(linked.id)) {
+        const valid = linked && ("wake" in linked
+          ? !!linked.wake && ["running", "pausing", "paused"].includes(linked.status) && this.learning.authorized(linked.id)
+          : ["running"].includes(linked.status) && this.observer.authorized(linked.id));
+        if (!valid) {
           throw new KnowledgeError("knowledge_unavailable", "学习依据的访问权限发生变化。");
         }
       }
@@ -1388,7 +1498,7 @@ export class ConversationStore {
     archive.knowledge = this.knowledge.tools(run,
       async (ref, field) => explicit().find((item) => item.ref === ref)?.origin ?? await this.resolveOrigin(archive, ref, field),
       allowed, () => this.questionOrigin(run));
-    archive.learning = {
+    if (!observerTask()) archive.learning = {
       mode: run.background ? "background" : "foreground",
       plan: (input, callId) => this.learning.stage(run, input, callId, allowed, async (ref, field) => {
         if (ref === "question") {

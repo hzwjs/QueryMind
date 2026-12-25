@@ -3,7 +3,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { arr, bool, int, obj, oneOf, opt, str, unknown as anySchema } from "@earendil-works/pi-schema";
-import { defineExtension, defineTool, GenerationTask, hook, ToolTask, type ConversationId, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, GenerationTask, hook, section, ToolTask, type ConversationId, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import {
   AgentRead, AgentReadError, memoryReadOptions, readOptions, resultReadOptions, schemaReadOptions,
   schemaText, type ReadDocument, type ReadOptions,
@@ -29,6 +29,28 @@ export type RunCallbacks = {
   onState?: (status: QueryRunStatus, data: Record<string, unknown>) => void;
   onToolRoundProgress?: (lines: string[]) => void;
 };
+
+const answerPresentationGuidance = [
+  "默认面向非技术人员，除非用户明确要求技术细节，用户可见正文、标题、表格列名和单元格禁止出现原始字段名、表名、状态码、内部代码和工具名等实现标识。",
+  "组织用户可见回答时，判断技术名称是否是理解结论所需的信息。",
+  "字段名、表名、状态码、工具名和其他实现标识属于技术名称。",
+  "技术名称不是理解结论所需信息时，从回答中省略，使用问题和业务上下文中的自然表达。",
+  "没有依据时不得猜测技术名称的业务含义。",
+  "技术名称影响结论、解释错误、说明查询依据或用户要求技术细节时，保留原名称。",
+  "省略技术名称不得改变数值、单位、时间范围、筛选条件和结论。",
+  "视图中的列名和单元格同样遵循技术名称规则，无法用已有依据解释的技术列从用户视图中省略，不猜测列值的业务名称。",
+  "状态码没有有据的业务名称时，正文和视图都禁止出现原始代码，优先省略状态列并在正文保留可读汇总；有据的业务名称才可替换代码。",
+  "SQL、Schema、校验结果、渲染绑定和证据中的原名称不受本规则影响。",
+  "回答开头提供可读结论，正文承担直接结论、时间范围、统计口径、关键数值和必要说明。",
+  "视图承担明细、分组和趋势，正文不要完整重复视图中的明细。",
+  "没有视图时，文字可以承载必要的表格信息。",
+  "标题、说明和表格分行组织，视图标题放在对应明细的上方，不要把标题和表格并排列在同一行。",
+  "使用标题说明表格或图表时，标题独占一行，表格或图表放在后续独立行；render_openui 的 heading 不得与 table 或 chart 放在同一 items 数组。",
+  "标题、说明、表格和图表按层级分行组织，标题与说明分别独占一行，表格和图表分别独占一行，同一 items 数组只放同一层级组件。",
+  "同一轮只保留一个与视图对应的主标题。",
+  "统计口径、时间名称和状态名称在正文与视图中保持一致，没有依据时保留结果中的业务表达，不改写状态含义。",
+  "根据结果决定是否需要视图、表格、指标或图表，不为每个问题套用固定布局。",
+].join(" ");
 
 type Receipt = {
   value: object;
@@ -451,7 +473,7 @@ export class TurnTools {
 export function createQueryMindExtension(
   active: ReadonlyMap<ConversationId, TurnTools>,
   storage: "memory" | "durable" | "enterprise" = "memory",
-  { learning }: { learning?: "foreground" | "background" } = {},
+  { learning, role }: { learning?: "foreground" | "background"; role?: "observer" } = {},
 ) {
   const turn = (conversationId: ConversationId) => {
     const scope = active.get(conversationId);
@@ -545,7 +567,7 @@ export function createQueryMindExtension(
   });
   const renderOpenUiTool = defineTool({
     name: "render_openui",
-    description: "用本轮最新执行且校验通过的 resultId 和真实列名绑定 OpenUI 布局。图表可用 rowNumbers 指定绘图行，同一结果中的表格保留全部行。有效视图会显示在本轮 Markdown 正文下方。正文可概括结论、补充说明，无需重复列出视图中的明细。新查询、校验失败或渲染失败使视图失效。调用失败返回绑定错误。回读结果不会恢复展示资格。",
+    description: "用本轮最新执行且校验通过的 resultId 和真实列名绑定 OpenUI 布局。默认面向非技术人员，用户未要求技术细节时，表格列名和单元格禁止出现原始字段名、表名、状态码和内部代码，无法用已有依据转换的技术列应省略。图表可用 rowNumbers 指定绘图行，同一结果中的表格保留全部行。有效视图会显示在本轮 Markdown 正文下方。正文可概括结论、补充说明，无需重复列出视图中的明细。使用标题说明表格或图表时，标题独占一行，说明独占一行，表格和图表各占一行，heading 不得与 table 或 chart 放在同一 items 数组，同一 items 数组只放同一层级组件。新查询、校验失败或渲染失败使视图失效。调用失败返回绑定错误。回读结果不会恢复展示资格。",
     parameters: renderOpenUiToolSchema,
     executionMode: "sequential",
     execute: ({ read, ...args }, api, context) => {
@@ -696,13 +718,18 @@ export function createQueryMindExtension(
     },
   });
 
-  return defineExtension({
-    name: "querymind",
-    tools: [repoSearch, repoRead, repoTrace, schemaDatabases, schemaSearch, schemaDescribe,
+  const tools = role === "observer"
+    ? [memoryRead, ...(storage === "memory" ? [] : [knowledgeWrite])]
+    : [repoSearch, repoRead, repoTrace, schemaDatabases, schemaSearch, schemaDescribe,
       ...(storage === "enterprise" ? [] : [executeSql, validateResultTool, renderOpenUiTool]),
       ...(storage === "durable" && learning !== "background" ? [memorySearch] : []), memoryRead,
       ...(storage === "memory" ? [] : [knowledgeSearch, knowledgeRead, knowledgeWrite]),
-      ...(learning ? [learningPlan] : [])],
+      ...(learning ? [learningPlan] : [])];
+
+  return defineExtension({
+    name: "querymind",
+    tools,
+    sections: [section("answer-presentation", () => answerPresentationGuidance)],
     hooks: [hook(ToolTask, {
       afterTool: async (call, result, api) => {
         if (!result.isError) return;

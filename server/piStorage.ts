@@ -15,16 +15,18 @@ import {
 } from "./piLearning.ts";
 import type { TurnArchive } from "./turnArchive.ts";
 import type { TurnTools } from "./piTools.ts";
+import { inputText, type PiUserInput } from "./userInput.ts";
 
 export type PiAdmission = { conversationId: string; submissionId: string };
 export type PiPosition = PiAdmission & { answerId: string };
-export type PiTurn = { question: string; answer: string };
+export type PiTurn = { question: string; answer: string; content?: PiUserInput };
 export type PiDurableOptions = {
   file: string;
   runId: string;
   requestId?: string;
   parent?: PiPosition;
   archive?: TurnArchive;
+  role?: "observer";
 };
 export type PiLearningOptions = {
   file: string;
@@ -48,6 +50,7 @@ export type PiRunInspection = {
   treeBusy: boolean;
   treeWritable: boolean;
   question?: string;
+  content?: PiUserInput;
   reason?: string;
 } & (
   | { state: "empty" }
@@ -190,7 +193,11 @@ async function entryAt(conversation: Conversation, id: EntryId) {
 
 function userText(entry: EntryRecord | undefined) {
   const content = entry?.model?.find((message) => message.role === "user")?.content;
-  return typeof content === "string" ? content : undefined;
+  return content === undefined ? undefined : inputText(content);
+}
+
+function userContent(entry: EntryRecord | undefined) {
+  return entry?.model?.find((message) => message.role === "user")?.content;
 }
 
 export function assistantAnswer(entry: EntryRecord | undefined) {
@@ -211,10 +218,15 @@ async function completedTurn(harness: Harness, position: PiPosition) {
     || String(submission.answer) !== position.answerId) return undefined;
   const conversation = await harness.conversation(conversationId, context);
   if (!conversation) return undefined;
-  const question = userText(await entryAt(conversation, submission.entry));
+  const entry = await entryAt(conversation, submission.entry);
+  const question = userText(entry);
+  const rawContent = userContent(entry);
+  const content = typeof rawContent === "string" ? undefined : rawContent;
   const answer = assistantAnswer(await entryAt(conversation, submission.answer));
   if (question === undefined || !answer || answer.limited) return undefined;
-  return { conversation, answerId: submission.answer, turn: { question, answer: answer.text } };
+  return { conversation, answerId: submission.answer, turn: {
+    question, answer: answer.text, ...(content === undefined ? {} : { content }),
+  } };
 }
 
 /** Only accepts positions already authorized by the conversation directory. */
@@ -437,17 +449,20 @@ export async function inspectPiRun(file: string, runId: string): Promise<PiRunIn
       || submission.requestId !== link.requestId) {
       return { ...treeState, state: "unanswered", admission, reason: "admission_unavailable" };
     }
-    const question = submission.entry === undefined ? undefined : userText(await entryAt(conversation, submission.entry));
+    const entry = submission.entry === undefined ? undefined : await entryAt(conversation, submission.entry);
+    const question = userText(entry);
+    const rawContent = userContent(entry);
+    const content = typeof rawContent === "string" ? undefined : rawContent;
     if (submission.status === "unanswered") {
-      return { ...treeState, state: "unanswered", admission, question, reason: submission.reason };
+      return { ...treeState, state: "unanswered", admission, question, content, reason: submission.reason };
     }
-    if (submission.status !== "done") return { ...treeState, state: "pending", admission, question };
+    if (submission.status !== "done") return { ...treeState, state: "pending", admission, question, content };
     const position = { ...admission, answerId: String(submission.answer) };
     const answer = assistantAnswer(await entryAt(conversation, submission.answer));
     if (answer?.limited) return { ...treeState, state: "unanswered", admission, question, reason: "model_output_limit" };
     return question !== undefined && answer
-      ? { ...treeState, state: "done", admission, position, question, answer: answer.text }
-      : { ...treeState, state: "unanswered", admission, question, reason: "transcript_unavailable" };
+      ? { ...treeState, state: "done", admission, position, question, content, answer: answer.text }
+      : { ...treeState, state: "unanswered", admission, question, content, reason: "transcript_unavailable" };
   }));
 }
 
@@ -558,7 +573,7 @@ async function targetConversation(runtime: PiRuntime, options: PiDurableOptions,
 
 /** Enroll one active turn before asking Pi to run anything in this tree. */
 export async function admitPiInput(
-  options: PiDurableOptions, question: string, tools: TurnTools,
+  options: PiDurableOptions, question: PiUserInput, tools: TurnTools,
   open: (storage: Storage) => Promise<PiRuntime>, stopped: () => boolean,
 ): Promise<AcceptedInput | undefined> {
   return inTree(options.file, async (tree, path) => {

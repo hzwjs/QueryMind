@@ -6,7 +6,9 @@ import { ModelResponseFailure, PiRunner, type PiBranch } from "./piRunner.ts";
 import { ConversationStore, failureEvent, positionOf, type StoredRun } from "./conversationStore.ts";
 import { KnowledgeError } from "./knowledgeStore.ts";
 import { LearningHost } from "./learningHost.ts";
+import { ObserverHost } from "./observerHost.ts";
 import { assertPiTreeWritable, PiTreeUnavailable } from "./piStorage.ts";
+import { createPiInput, samePiInput, type PiUserInput } from "./userInput.ts";
 import type { MvpEvent } from "./types.ts";
 import {
   createRecoveryCookie, isRecoveryRef, progressReceipt, publishedRecovery, recoveryEvidence, sameOriginRecovery,
@@ -38,24 +40,32 @@ type FollowUpRecord = {
   timer: NodeJS.Timeout;
   recovery?: { run: RunRecovery; published: PublishedRecovery };
 };
+type AppFeatures = { observer?: boolean };
 const replayLifetime = 5 * 60_000;
 const followUpLifetime = 60 * 60_000;
 const maxFollowUps = 512;
 const unexpectedRunFailureMessage = "查询失败，请检查服务连接和模型配置。";
 
-export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist/client"), stateDir = process.env.QUERYMIND_STATE_DIR) {
+export function createApp(
+  now = Date.now, clientDist = join(process.cwd(), "dist/client"), stateDir = process.env.QUERYMIND_STATE_DIR,
+  features: AppFeatures = {},
+) {
   const app = express();
   const runs = new Map<string, RunRecord>();
   const followUps = new Map<string, FollowUpRecord>();
   const recoveryRuns = new Map<string, string>();
   const store = stateDir ? new ConversationStore(stateDir, now, clientDist) : undefined;
   const learning = store && new LearningHost(store, now);
+  const observer = store && (features.observer ?? process.env.QUERYMIND_OBSERVER !== "off") ? new ObserverHost(store) : undefined;
   const recoveryCookie = createRecoveryCookie(store?.cookieKey());
   app.locals.conversations = store;
   app.locals.learning = learning;
+  app.locals.observer = observer;
 
   const requestBytes = 64 * 1024;
+  const attachmentRequestBytes = 36 * 1024 * 1024;
   const json = express.json({ limit: requestBytes });
+  const turnJson = express.json({ limit: attachmentRequestBytes });
 
   app.use("/api/mvp", (_request, response, next) => {
     response.set({ "cache-control": "no-store", "cross-origin-resource-policy": "same-origin" });
@@ -187,10 +197,21 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
     return response.json({ ok: true });
   });
 
-  app.post("/api/mvp/turns", json, async (request, response) => {
+  app.post("/api/mvp/turns", turnJson, async (request, response) => {
     if (!sameOriginRecovery(request)) return response.sendStatus(404);
-    const question = typeof request.body?.question === "string" ? request.body.question.trim() : "";
-    if (!question) return response.status(400).json({ error: "question is required" });
+    const questionText = typeof request.body?.question === "string" ? request.body.question : "";
+    const parsedInput = createPiInput(questionText, request.body?.images);
+    if (!parsedInput) return response.status(400).json({ error: "question or supported images are required" });
+    const allowLarge: unknown = request.body?.allowLarge;
+    if (allowLarge !== undefined && allowLarge !== true) return response.status(400).json({ error: "invalid large input flag" });
+    const bodyBytes = Buffer.byteLength(JSON.stringify(request.body));
+    if (!Array.isArray(request.body?.images) && allowLarge !== true && bodyBytes > requestBytes) {
+      return response.status(413).json({ error: "request is too large" });
+    }
+    if (!Array.isArray(request.body?.images) && allowLarge === true && bodyBytes > 3 * 1024 * 1024) {
+      return response.status(413).json({ error: "text attachment is too large" });
+    }
+    const { question, content } = parsedInput;
     const mode: unknown = request.body?.mode;
     if (mode !== undefined && mode !== "enterprise") return response.status(400).json({ error: "invalid mode" });
     const pinned: unknown = request.body?.pinned;
@@ -240,7 +261,9 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
         saved = await store.settled(saved);
         if (saved.deleted) return response.status(404).json({ code: "session_deleted" });
         if (!store.canOpen(saved)) return response.status(404).json({ code: "knowledge_unavailable" });
-        if ((saved.mode ?? undefined) !== mode || (saved.parentId ?? undefined) !== requestedParent?.runId || (await store.turn(saved)).question !== question) {
+        const existingTurn = await store.turn(saved);
+        if ((saved.mode ?? undefined) !== mode || (saved.parentId ?? undefined) !== requestedParent?.runId ||
+          existingTurn.question !== question || !samePiInput(existingTurn.content ?? existingTurn.question, content)) {
           return response.status(409).json({ error: "recovery reference already in use" });
         }
         const pending = runs.get(saved.id)?.admission;
@@ -255,13 +278,14 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
         saved = store.byId(owner, saved.id)!;
       } else {
         if (durableParent && !store.canOpen(durableParent)) return response.status(403).json({ code: "knowledge_unavailable" });
-        saved = store.claim(owner, requestRef, question, durableParent, mode, { pinned: pinned === true, fork: fork === true });
+        saved = store.claim(owner, requestRef, question, durableParent, mode,
+          { pinned: pinned === true, fork: fork === true }, content);
       }
       const { runId, accessToken } = store.reference(saved);
       const run: RunRecord = { id: runId, accessToken, owner, stored: saved, events: [], listeners: new Set() };
       runs.set(run.id, run);
       emit(run, "run.started", { runId });
-      void runTurn(run, question, undefined, durableParent);
+      void runTurn(run, content, undefined, durableParent);
       try {
         await run.admission;
       } catch (error) {
@@ -294,7 +318,7 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
       const owner = recoveryCookie.ensure(request, response);
       if (recoveryRuns.has(recoveryKey(owner, ref))) return response.status(409).json({ error: "recovery reference already in use" });
       const startedAt = now();
-      recovery = { owner, ref, question, parentId: isRunReference(parent) ? parent.runId : undefined,
+      recovery = { owner, ref, question, content, parentId: isRunReference(parent) ? parent.runId : undefined,
         startedAt, waitMs: 0 };
     }
     const run: RunRecord = {
@@ -305,7 +329,7 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
     runs.set(run.id, run);
     if (recovery) recoveryRuns.set(recoveryKey(recovery.owner, recovery.ref), run.id);
     emit(run, "run.started", { runId: run.id });
-    void runTurn(run, question, previous?.branch);
+    void runTurn(run, content, previous?.branch);
     return response.status(202).json({ runId: run.id, accessToken: run.accessToken });
   });
 
@@ -337,7 +361,7 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
     const common = {
       run: { runId: id, accessToken },
       hasParent: Boolean(recovery.parentId), parent: recoveryParent(recovery.parentId, owner),
-      question: recovery.question, startedAt: recovery.startedAt, waitMs: recovery.waitMs,
+      question: recovery.question, content: recovery.content, startedAt: recovery.startedAt, waitMs: recovery.waitMs,
       ...recoveryHistory(recovery.parentId, owner),
     };
     const published = completed?.recovery?.published;
@@ -456,13 +480,14 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
     for (const listener of run.listeners) listener(event);
   }
 
-  async function runTurn(run: RunRecord, input: string, parent?: PiBranch, durableParent?: StoredRun) {
+  async function runTurn(run: RunRecord, input: PiUserInput, parent?: PiBranch, durableParent?: StoredRun) {
     const saved = run.stored;
     const runner = run.runner = new PiRunner(undefined, saved && store ? {
       file: store.file(saved), runId: run.id, requestId: saved.ref, archive: store.archive(saved),
       parent: durableParent && positionOf(durableParent),
     } : undefined);
     const leaveForeground = learning?.enterForeground();
+    const leaveObserverForeground = observer?.enterForeground();
     // An accepted stop owns the terminal event, even if Pi returns a late answer.
     const progress = (type: string, data: Record<string, unknown>) => {
       if (run.runner && !run.stopping) emit(run, type, data);
@@ -496,6 +521,7 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
         if (saved && store) {
           const position = runner.position();
           if (!position || !store.publish(saved, position, runner.originalAnswer ?? answer)) return;
+          observer?.enqueue(saved);
         } else {
           rememberFollowUp(run, runner.branch(), answer, evidence, result?.openui);
         }
@@ -533,6 +559,7 @@ export function createApp(now = Date.now, clientDist = join(process.cwd(), "dist
           // The terminal event and publication already have their own receipts.
         } finally {
           leaveForeground?.();
+          leaveObserverForeground?.();
         }
       }
     }

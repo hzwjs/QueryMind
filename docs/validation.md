@@ -19,6 +19,7 @@ npm run build
 | 跨会话原文、索引重建、分支引用、附件归属、权限切换、搜索定位 | [持久会话检索](../test/durable-runtime.test.ts)、[浏览器会话](../test/queryRecovery.test.ts) |
 | 跨库批量描述、历史与执行资格分离、结构变化、拒绝、冲突与并发刷新 | [描述刷新](../test/schema-reuse.test.ts)、[DBX 回执](../test/dbxMcpClient.test.ts) |
 | 知识工具、会话授权隔离、版本修订、并发、撤回与在途取消 | [工具与长文](../test/knowledgeTools.test.ts)、[知识与持久会话](../test/knowledgeDurable.test.ts) |
+| 前台发布后的观察任务、工具隔离、普通知识写入和前台会话隐藏 | [观察宿主](../test/observerHost.test.ts) |
 | 知识原件、重启发布、同轮回滚、历史检索别名与浏览器操作 | [恢复及溯源](../test/knowledgeRecovery.test.ts)、[工作区](../test/knowledgeUI.test.ts)、[界面状态](../test/queryState.test.ts) |
 | Pi 等待、到期与事件投递、独立研究会话、重启检查和原生中止 | [Pi 学习任务](../test/piLearning.test.ts)、[跨版本模拟助手](../test/learningHostFixture.test.ts) |
 | 学习安排、改期、前台优先、暂停、取消、撤权和知识版本归属 | [学习宿主](../test/learningHost.test.ts)、[安排与来源](../test/learningStore.test.ts)、[学习记录界面](../test/learningUI.test.ts) |

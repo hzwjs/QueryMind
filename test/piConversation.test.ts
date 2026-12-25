@@ -38,7 +38,25 @@ test("ordinary questions and answers stay in native Pi history through six follo
   assert.match(description ?? "", /重启服务后无法恢复/);
   assert.match(description ?? "", /无档案时[^。]*本轮资料/);
   assert.ok(!getCurrentTools(transcript).some(({ name }) => name === "memory_search"));
-  assert.equal(getCurrentSystemPrompt(transcript), "");
+  const system = getCurrentSystemPrompt(transcript);
+  assert.match(system, /组织用户可见回答/);
+  assert.match(system, /默认面向非技术人员/);
+  assert.match(system, /字段名、表名、状态码/);
+  assert.match(system, /从回答中省略/);
+  assert.match(system, /不得猜测技术名称的业务含义/);
+  assert.match(system, /视图中的列名和单元格同样遵循技术名称规则/);
+  assert.match(system, /状态码没有有据的业务名称时/);
+  assert.match(system, /正文和视图都禁止出现原始代码/);
+  assert.match(system, /SQL、Schema、校验结果、渲染绑定和证据/);
+  assert.match(system, /正文承担直接结论、时间范围、统计口径、关键数值和必要说明/);
+  assert.match(system, /正文不要完整重复视图中的明细/);
+  assert.match(system, /视图标题放在对应明细的上方/);
+  assert.match(system, /标题独占一行，表格或图表放在后续独立行/);
+  assert.match(system, /heading 不得与 table 或 chart 放在同一 items 数组/);
+  assert.match(system, /标题与说明分别独占一行，表格和图表分别独占一行/);
+  assert.match(system, /统计口径、时间名称和状态名称在正文与视图中保持一致/);
+  assert.match(system, /不为每个问题套用固定布局/);
+  assert.doesNotMatch(system, /created_at|申请时间/);
   assert.deepEqual(transcript.flatMap((message) => message.role === "user" ? [message.content] : []),
     ["统计记录数", ...Array.from({ length: 6 }, (_, i) => `范围补充 ${i + 1}`)]);
   assert.deepEqual(transcript.flatMap((message) => message.role === "assistant"

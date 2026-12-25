@@ -3,6 +3,7 @@ import type { Request, Response } from "express";
 import type { KnowledgeCitation } from "./knowledgeTypes.ts";
 import type { LearningCitation } from "./learningTypes.ts";
 import type { MvpEvent } from "./types.ts";
+import type { PiUserInput } from "./userInput.ts";
 
 export type RunReference = { runId: string; accessToken: string };
 type Source = { source: "repository"; ref: string };
@@ -10,6 +11,7 @@ export type RecoveryTranscript = {
   knowledge?: KnowledgeCitation[];
   learning?: LearningCitation[];
   question: string;
+  content?: PiUserInput;
   answer: string;
   evidence: Source[];
 };
@@ -19,6 +21,7 @@ export type RunRecovery = {
   owner: string;
   ref: string;
   question: string;
+  content?: PiUserInput;
   parentId?: string;
   startedAt: number;
   waitMs: number;
@@ -42,6 +45,7 @@ export type RecoverySnapshot = RecoveryHistoryPage & {
   parent?: RunReference;
   hasParent: boolean;
   question: string;
+  content?: PiUserInput;
   startedAt: number;
   waitMs: number;
 } & (
@@ -102,7 +106,7 @@ export function publishedRecovery(
   recovery: RunRecovery, answer: string, evidence: Source[], openui?: string,
 ): PublishedRecovery {
   return {
-    question: recovery.question, answer, evidence,
+    question: recovery.question, content: recovery.content, answer, evidence,
     // Missing means a text answer. Null means the view outlived its replay window.
     openui: openui && Buffer.byteLength(openui) > 512 * 1024 ? null : openui,
   };

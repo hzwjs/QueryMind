@@ -155,7 +155,18 @@ test("browser identity recovers ten Pi turns, both branches and the same accepte
   assert.ok(getCurrentTools(transcript).some(({ name }) => name === "memory_search"));
   assert.match(description, /不会写入共享知识/);
   assert.match(description, /历史引用不授予/);
-  assert.equal(getCurrentSystemPrompt(transcript), "");
+  const system = getCurrentSystemPrompt(transcript);
+  assert.match(system, /组织用户可见回答/);
+  assert.match(system, /默认面向非技术人员/);
+  assert.match(system, /视图中的列名和单元格同样遵循技术名称规则/);
+  assert.match(system, /状态码没有有据的业务名称时/);
+  assert.match(system, /正文和视图都禁止出现原始代码/);
+  assert.match(system, /正文不要完整重复视图中的明细/);
+  assert.match(system, /标题独占一行，表格或图表放在后续独立行/);
+  assert.match(system, /heading 不得与 table 或 chart 放在同一 items 数组/);
+  assert.match(system, /标题与说明分别独占一行，表格和图表分别独占一行/);
+  assert.match(system, /统计口径、时间名称和状态名称在正文与视图中保持一致/);
+  assert.doesNotMatch(system, /created_at|申请时间/);
 });
 
 test("a Pi tool-rendered attachment survives closing its writer and replaying its events", async (t) => {
@@ -676,7 +687,7 @@ test("a lost SQL receipt quarantines the whole tree before the agent ends the tu
 
 test("grant and data-source changes isolate earlier runs without retaining launch arguments", async (t) => {
   const dir = await directory(t);
-  const prior = { QUERYMIND_ACCESS_SCOPE: process.env.QUERYMIND_ACCESS_SCOPE, DBX_MCP_ARGS: process.env.DBX_MCP_ARGS };
+  const prior = { QUERYMIND_ACCESS_SCOPE: process.env.QUERYMIND_ACCESS_SCOPE, DBX_MCP_ARGS: process.env.DBX_MCP_ARGS, DBX_DATA_DIR: process.env.DBX_DATA_DIR };
   t.after(() => {
     for (const [key, value] of Object.entries(prior)) {
       if (value === undefined) delete process.env[key];
@@ -685,8 +696,10 @@ test("grant and data-source changes isolate earlier runs without retaining launc
   });
   const args = JSON.stringify(["--profile", randomUUID()]);
   const version = randomUUID();
+  const dataDir = join(dir, "dbx-a");
   process.env.QUERYMIND_ACCESS_SCOPE = version;
   process.env.DBX_MCP_ARGS = args;
+  process.env.DBX_DATA_DIR = dataDir;
   const { store, run, owner, ref, position, output } = await staged(dir, t);
   assert.ok(store.publish(run, position, output.answer));
   store.close();
@@ -694,6 +707,12 @@ test("grant and data-source changes isolate earlier runs without retaining launc
   const scope = String(db.prepare("SELECT scope FROM runs").get()?.scope);
   db.close();
   assert.ok(scope && !scope.includes(version) && !scope.includes(JSON.parse(args)[1]));
+  process.env.DBX_DATA_DIR = join(dir, "dbx-b");
+  const profileChanged = new ConversationStore(dir);
+  await profileChanged.ready;
+  assert.deepEqual(profileChanged.directory(owner), []);
+  profileChanged.close();
+  process.env.DBX_DATA_DIR = dataDir;
   for (const [authorization, command] of [[randomUUID(), args], [version, JSON.stringify(["--profile", randomUUID()])]]) {
     process.env.QUERYMIND_ACCESS_SCOPE = authorization;
     process.env.DBX_MCP_ARGS = command;
